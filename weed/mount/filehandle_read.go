@@ -35,6 +35,16 @@ func (fh *FileHandle) readFromChunksWithContext(ctx context.Context, buff []byte
 	fh.entryLock.RLock()
 	defer fh.entryLock.RUnlock()
 
+	if fh.sseStage != nil && fh.sseStage.dirty {
+		if offset < 0 {
+			return 0, 0, errors.New("invalid read offset")
+		}
+		if offset >= int64(len(fh.sseStage.buf)) {
+			return 0, 0, io.EOF
+		}
+		return int64(copy(buff, fh.sseStage.buf[offset:])), 0, nil
+	}
+
 	fileFullPath := fh.FullPath()
 
 	entry := fh.GetEntry()

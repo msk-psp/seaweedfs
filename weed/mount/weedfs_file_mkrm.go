@@ -148,10 +148,57 @@ func (wfs *WFS) Create(cancel <-chan struct{}, in *fuse.CreateIn, name string, o
 		}
 	}
 
+	if wfs.option.SSES3CSIWrite {
+		if code := wfs.resizeCSIEncryptedFile(ctx, fileHandle, 0); code != fuse.OK {
+			wfs.rollbackFailedSSECreate(dirFullPath, entryFullPath, name, inode, openFh)
+			return code
+		}
+		wfs.outputHandleEntry(&out.EntryOut, inode, fileHandle)
+	}
 	out.Fh = uint64(openFh)
 	out.OpenFlags = 0
+	if wfs.option.SSES3CSIWrite {
+		out.OpenFlags = fuse.FOPEN_DIRECT_IO
+	}
 
 	return fuse.OK
+}
+
+// rollbackFailedSSECreate cleans up an eagerly created 0-byte unencrypted
+// placeholder on the filer when the follow-up SSE-S3 gateway write fails.
+// It deletes the filer entry only when it still carries the placeholder's
+// inode and remains unencrypted and empty, so a concurrent replacement or an
+// ambiguously committed SSE-S3 write is never removed.
+func (wfs *WFS) rollbackFailedSSECreate(dirFullPath, entryFullPath util.FullPath, name string, inode uint64, openFh FileHandleId) {
+	if current, _, err := wfs.lookupFilerEntry(context.Background(), entryFullPath); err == nil &&
+		current.GetAttributes().GetInode() == inode &&
+		current.SSEType() == filer_pb.SSEType_NONE &&
+		filer.FileSize(current) == 0 {
+		deleteReq := &filer_pb.DeleteEntryRequest{
+			Directory:    dirFullPath.Sanitized(),
+			Name:         name,
+			IsDeleteData: true,
+			Signatures:   []int32{wfs.signature},
+		}
+		resp, delErr := wfs.streamDeleteEntry(context.Background(), deleteReq)
+		if delErr != nil {
+			glog.Warningf("create %s: rollback unencrypted entry after SSE-S3 failure: %v", entryFullPath, delErr)
+		} else {
+			if wfs.metaCache != nil {
+				event := resp.GetMetadataEvent()
+				if event == nil {
+					event = metadataDeleteEvent(string(dirFullPath), name, false)
+				}
+				if applyErr := wfs.applyLocalMetadataEvent(context.Background(), event); applyErr != nil {
+					glog.Warningf("create %s: rollback local metadata apply failed: %v", entryFullPath, applyErr)
+					wfs.inodeToPath.InvalidateChildrenCache(dirFullPath)
+				}
+			}
+			wfs.inodeToPath.RemovePathOf(inode, entryFullPath)
+		}
+	}
+	wfs.ReleaseHandle(openFh)
+	wfs.inodeToPath.Forget(inode, 1, nil, nil)
 }
 
 // createHandleVisible runs as soon as Create's handle can be found by other
@@ -169,21 +216,45 @@ func (wfs *WFS) openExistingForCreate(ctx context.Context, in *fuse.CreateIn, en
 			entryFullPath, entry.Attributes.Uid, entry.Attributes.Gid, entry.Attributes.FileMode)
 		return fuse.Status(syscall.EEXIST)
 	}
+	if wfs.option.SSES3CSIWrite {
+		if sse := entry.SSEType(); sse != filer_pb.SSEType_NONE && sse != filer_pb.SSEType_SSE_S3 {
+			return fuse.ENOTSUP
+		}
+	}
 	inode := wfs.inodeToPath.Lookup(entryFullPath, entry.Attributes.Crtime, false, len(entry.HardLinkId) > 0, entry.Attributes.Inode, true)
 	fileHandle, openFh, status := wfs.AcquireHandle(ctx, inode, in.Flags, in.Uid, in.Gid)
 	if status != fuse.OK {
 		return status
 	}
-	if in.Flags&syscall.O_TRUNC != 0 && in.Flags&fuse.O_ANYWRITE != 0 {
-		if code := wfs.truncateEntry(ctx, entryFullPath, entry); code != fuse.OK {
+	if wfs.option.SSES3CSIWrite {
+		if sse := fileHandle.GetEntry().sseType(); sse != filer_pb.SSEType_NONE && sse != filer_pb.SSEType_SSE_S3 {
 			wfs.ReleaseHandle(openFh)
+			wfs.inodeToPath.Forget(inode, 1, nil, nil)
+			return fuse.ENOTSUP
+		}
+	}
+	if in.Flags&syscall.O_TRUNC != 0 && in.Flags&fuse.O_ANYWRITE != 0 {
+		var code fuse.Status
+		if wfs.option.SSES3CSIWrite {
+			code = wfs.resizeCSIEncryptedFile(ctx, fileHandle, 0)
+		} else {
+			code = wfs.truncateEntry(ctx, entryFullPath, entry)
+		}
+		if code != fuse.OK {
+			wfs.ReleaseHandle(openFh)
+			wfs.inodeToPath.Forget(inode, 1, nil, nil)
 			return code
 		}
+		wfs.outputHandleEntry(&out.EntryOut, inode, fileHandle)
 		entry = fileHandle.GetEntry().GetEntry()
+	} else {
+		wfs.outputPbEntry(&out.EntryOut, inode, entry)
 	}
-	wfs.outputPbEntry(&out.EntryOut, inode, entry)
 	out.Fh = uint64(openFh)
 	out.OpenFlags = 0
+	if wfs.option.SSES3CSIWrite {
+		out.OpenFlags = fuse.FOPEN_DIRECT_IO
+	}
 	wfs.reportOpenPath(in.Flags, entryFullPath, entry)
 	return fuse.OK
 }
@@ -195,6 +266,9 @@ func (wfs *WFS) openExistingForCreate(ctx context.Context, in *fuse.CreateIn, en
  * regular files that will be called instead.
  */
 func (wfs *WFS) Mknod(cancel <-chan struct{}, in *fuse.MknodIn, name string, out *fuse.EntryOut) (code fuse.Status) {
+	if wfs.option.SSES3CSIWrite {
+		return fuse.ENOTSUP
+	}
 
 	var s fuse.Status
 	if name, s = checkName(name); s != fuse.OK {

@@ -94,6 +94,7 @@ type Option struct {
 
 	VolumeServerAccess   string // how to access volume servers
 	SSES3Reader          *SSES3Reader
+	SSES3CSIWrite        bool
 	Cipher               bool // whether encrypt data on volume server
 	UidGidMapper         *meta_cache.UidGidMapper
 	IncludeSystemEntries bool
@@ -177,7 +178,8 @@ type Option struct {
 }
 
 type WFS struct {
-	readAuth *ReadAuth
+	sseCSIStagedBytes atomic.Int64
+	readAuth          *ReadAuth
 	// chunkProofs keeps the assignment proofs of uploaded chunks until their
 	// entries are stored; nil without a filer token, which gets none.
 	chunkProofs *chunkProofs
@@ -1496,6 +1498,9 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 	// A dirty handle replays its own changes onto the peer's entry, keeping
 	// its pages. An unmergeable change or a replaced file keeps the writes;
 	// the flush reports the conflict.
+	if fh.sseStage != nil && fh.sseStage.dirty {
+		return
+	}
 	if fh.dirtyMetadata && base != nil {
 		if sameContentFile(candidate, base) && fh.mergePeerContent(candidate, base) {
 			fh.adoptPeerBase(proto.Clone(candidate).(*filer_pb.Entry))

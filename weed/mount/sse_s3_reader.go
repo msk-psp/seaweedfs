@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"math/rand/v2"
+	"net/http"
 	"net/url"
 	"path"
 	"slices"
@@ -13,6 +14,7 @@ import (
 	"sync"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
@@ -37,10 +39,12 @@ var (
 // SSES3Reader makes signed range requests for one mounted bucket. The S3
 // gateway owns the encryption keys and applies its normal GetObject policy.
 type SSES3Reader struct {
-	cfg       aws.Config
-	endpoints func(context.Context) ([]string, error)
-	root      string
-	bucket    string
+	cfg          aws.Config
+	endpoints    func(context.Context) ([]string, error)
+	root         string
+	mountPrefix  string // bucket-relative directory, including its trailing slash
+	bucket       string
+	requireHTTPS bool
 
 	clientLock sync.Mutex
 	client     *s3.Client
@@ -62,6 +66,46 @@ func NewSSES3Reader(ctx context.Context, bucketPath string, filers []pb.ServerAd
 		root:   bucketPath + "/",
 		bucket: path.Base(bucketPath),
 	}, nil
+}
+
+// NewSSES3ReaderForMount binds the signing identity to the mounted bucket
+// directory. Check the physical path and the final logical S3 key because
+// version entries on the filer can resolve to a different key.
+func NewSSES3ReaderForMount(ctx context.Context, bucketsPath, mountPath string, filers []pb.ServerAddress, grpcDialOption grpc.DialOption, filerTokenSource security.FilerTokenSource) (*SSES3Reader, error) {
+	if !path.IsAbs(bucketsPath) || !path.IsAbs(mountPath) || path.Clean(mountPath) != mountPath {
+		return nil, errors.New("SSE-S3 requires a canonical absolute mount path")
+	}
+	root := path.Clean(bucketsPath)
+	relative, ok := strings.CutPrefix(mountPath, root+"/")
+	if root == "/" || !ok || relative == "" {
+		return nil, errors.New("SSE-S3 mount is outside the filer buckets directory")
+	}
+	bucket, prefix, _ := strings.Cut(relative, "/")
+	r, err := NewSSES3Reader(ctx, root+"/"+bucket, filers, grpcDialOption, filerTokenSource)
+	if err != nil {
+		return nil, err
+	}
+	if prefix != "" {
+		r.mountPrefix = prefix + "/"
+	}
+	return r, nil
+}
+
+// RequirePrivatePrefixHTTPS opts in to stricter endpoint and path rules for CSI.
+func (r *SSES3Reader) RequirePrivatePrefixHTTPS() error {
+	if r.mountPrefix == "" {
+		return errors.New("CSI SSE-S3 requires a mount scoped to a bucket subdirectory")
+	}
+	r.requireHTTPS = true
+	return nil
+}
+
+func (r *SSES3Reader) objectKey(fullPath string) (string, bool) {
+	key, ok := strings.CutPrefix(fullPath, r.root)
+	if !ok || key == "" || key == "." || key == ".." || path.IsAbs(key) || path.Clean(key) != key || strings.HasPrefix(key, "../") || !strings.HasPrefix(key, r.mountPrefix) {
+		return "", false
+	}
+	return key, true
 }
 
 // listS3Endpoints asks a filer for its masters with the mount's filer token,
@@ -128,6 +172,8 @@ func (r *SSES3Reader) gatewayClient(ctx context.Context, failed string) (*s3.Cli
 	}
 	if https := slices.DeleteFunc(slices.Clone(endpoints), func(endpoint string) bool { return !isHTTPS(endpoint) }); len(https) > 0 {
 		endpoints = https
+	} else if r.requireHTTPS {
+		return nil, "", errNoS3Gateway
 	}
 	endpoints = slices.DeleteFunc(endpoints, func(endpoint string) bool { return endpoint == failed })
 	if len(endpoints) == 0 {
@@ -140,9 +186,47 @@ func (r *SSES3Reader) gatewayClient(ctx context.Context, failed string) (*s3.Cli
 	r.client = s3.NewFromConfig(r.cfg, func(o *s3.Options) {
 		o.BaseEndpoint = aws.String(endpoint)
 		o.UsePathStyle = true
+		o.HTTPClient = noRedirectHTTPClient(r.cfg.HTTPClient)
 	})
 	r.endpoint = endpoint
 	return r.client, endpoint, nil
+}
+
+func rejectGatewayRedirect(*http.Request, []*http.Request) error {
+	return errors.New("S3 gateway redirects are not allowed")
+}
+
+func noRedirectHTTPClient(base aws.HTTPClient) aws.HTTPClient {
+	switch c := base.(type) {
+	case nil:
+		b := awshttp.NewBuildableClient()
+		return &http.Client{
+			Transport:     b.GetTransport(),
+			Timeout:       b.GetTimeout(),
+			CheckRedirect: rejectGatewayRedirect,
+		}
+	case *http.Client:
+		cloned := *c
+		cloned.CheckRedirect = rejectGatewayRedirect
+		return &cloned
+	case *awshttp.BuildableClient:
+		return &http.Client{
+			Transport:     c.GetTransport(),
+			Timeout:       c.GetTimeout(),
+			CheckRedirect: rejectGatewayRedirect,
+		}
+	default:
+		return base
+	}
+}
+
+func (r *SSES3Reader) evictGatewayClient(client *s3.Client) {
+	r.clientLock.Lock()
+	if r.client == client {
+		r.client = nil
+		r.endpoint = ""
+	}
+	r.clientLock.Unlock()
 }
 
 // getObject retries once on another gateway when the current one cannot be
@@ -157,11 +241,7 @@ func (r *SSES3Reader) getObject(ctx context.Context, req *s3.GetObjectInput) (*s
 	if !errors.As(err, &sendErr) || ctx.Err() != nil {
 		return obj, err
 	}
-	r.clientLock.Lock()
-	if r.client == client {
-		r.client = nil
-	}
-	r.clientLock.Unlock()
+	r.evictGatewayClient(client)
 	retry, _, pickErr := r.gatewayClient(ctx, endpoint)
 	if pickErr != nil {
 		return nil, err
@@ -177,8 +257,8 @@ func sseObjectETag(entry *filer_pb.Entry) string {
 }
 
 func (r *SSES3Reader) readAt(ctx context.Context, fullPath, etag, version string, size int64, buf []byte, offset int64) (int64, error) {
-	key, ok := strings.CutPrefix(fullPath, r.root)
-	if !ok || key == "" || key == "." || key == ".." || path.IsAbs(key) || path.Clean(key) != key || strings.HasPrefix(key, "../") {
+	key, ok := r.objectKey(fullPath)
+	if !ok {
 		return 0, errNativeSSERead
 	}
 	versionFile := false
@@ -186,6 +266,9 @@ func (r *SSES3Reader) readAt(ctx context.Context, fullPath, etag, version string
 		if object, found := strings.CutSuffix(strings.TrimSuffix(dir, "/"), s3_constants.VersionsFolder); found && object != "" {
 			key, versionFile = object, true
 		}
+	}
+	if !strings.HasPrefix(key, r.mountPrefix) {
+		return 0, errSSES3Permission
 	}
 	if offset < 0 || size < 0 {
 		return 0, errors.New("invalid S3 object range")

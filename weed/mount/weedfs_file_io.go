@@ -2,6 +2,7 @@ package mount
 
 import (
 	"context"
+	"syscall"
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -64,6 +65,7 @@ import (
 	 * @param ino the inode number
 	 * @param fi file information
 */
+
 func (wfs *WFS) Open(cancel <-chan struct{}, in *fuse.OpenIn, out *fuse.OpenOut) (status fuse.Status) {
 	var fileHandle *FileHandle
 	var openFh FileHandleId
@@ -72,10 +74,20 @@ func (wfs *WFS) Open(cancel <-chan struct{}, in *fuse.OpenIn, out *fuse.OpenOut)
 	fileHandle, openFh, status = wfs.AcquireHandle(ctx, in.NodeId, in.Flags, in.Uid, in.Gid)
 	if status == fuse.OK {
 		sse := fileHandle.GetEntry().sseType()
+		if wfs.option.SSES3CSIWrite && sse != filer_pb.SSEType_NONE && sse != filer_pb.SSEType_SSE_S3 {
+			wfs.ReleaseHandle(openFh)
+			return fuse.ENOTSUP
+		}
 		encrypted := openFlagsToAccessMask(in.Flags)&fuse.R_OK != 0 && sse != filer_pb.SSEType_NONE
 		if encrypted && (sse != filer_pb.SSEType_SSE_S3 || wfs.option.SSES3Reader == nil) {
 			wfs.ReleaseHandle(openFh)
 			return fuse.ENOTSUP
+		}
+		if wfs.option.SSES3CSIWrite && in.Flags&syscall.O_TRUNC != 0 && in.Flags&fuse.O_ANYWRITE != 0 {
+			if status := wfs.resizeCSIEncryptedFile(ctx, fileHandle, 0); status != fuse.OK {
+				wfs.ReleaseHandle(openFh)
+				return status
+			}
 		}
 		out.Fh = uint64(openFh)
 		out.OpenFlags = 0
@@ -84,7 +96,7 @@ func (wfs *WFS) Open(cancel <-chan struct{}, in *fuse.OpenIn, out *fuse.OpenOut)
 		// For read-only opens, set FOPEN_KEEP_CACHE when the file's mtime
 		// has not changed since the last open.  This tells the kernel to
 		// preserve its existing page cache, avoiding redundant reads.
-		if encrypted {
+		if encrypted || wfs.option.SSES3CSIWrite {
 			// Authorize each read with the gateway, including on a reopened inode.
 			out.OpenFlags = fuse.FOPEN_DIRECT_IO
 		} else if in.Flags&fuse.O_ANYWRITE == 0 {
