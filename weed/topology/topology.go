@@ -65,6 +65,7 @@ type Topology struct {
 
 	chanFullVolumes    chan storage.VolumeInfo
 	chanCrowdedVolumes chan storage.VolumeInfo
+	writableChanges    *writableChanges
 
 	Configuration *Configuration
 
@@ -196,6 +197,8 @@ type Topology struct {
 	// fileKeyReporters are the volume servers that reported to this master
 	// since the leader last changed
 	fileKeyReporters sync.Map
+	// ignoredFileKeys is the last out-of-range key each server reported
+	ignoredFileKeys sync.Map
 }
 
 type quarantinedVolume struct {
@@ -447,6 +450,7 @@ func NewTopology(id string, seq sequence.Sequencer, volumeSizeLimit uint64, puls
 
 	t.chanFullVolumes = make(chan storage.VolumeInfo)
 	t.chanCrowdedVolumes = make(chan storage.VolumeInfo)
+	t.writableChanges = newWritableChanges()
 
 	t.allocationDeferral.Store(-1)
 
@@ -1013,7 +1017,7 @@ func (t *Topology) nextFileId(count uint64) (uint64, error) {
 	for {
 		ceiling, own := t.fileIdCeiling.Load(), t.ownFileIdCeiling.Load()
 		id := t.Sequence.NextFileId(count)
-		if id > math.MaxUint64-2*count-fileIdCeilingStep {
+		if id > fileIdLimit-2*count-fileIdCeilingStep {
 			return 0, fmt.Errorf("file ids are used up at %d", id)
 		}
 		if own != 0 && own == ceiling && id+count <= ceiling && t.ownFileIdCeiling.Load() == own {
@@ -1069,6 +1073,11 @@ func (t *Topology) RaiseFileIdCeiling(ceiling uint64, by string) {
 	if ceiling == 0 {
 		return
 	}
+	if ceiling > fileIdLimit {
+		// recorded by a master that followed an out-of-range report
+		glog.Warningf("ignore file id ceiling %d recorded by %q: past %d", ceiling, by, uint64(fileIdLimit))
+		return
+	}
 	others := by == "" || by != t.fileIdCeilingBy
 	// before the ceiling is published, so no draw under it comes from below
 	if others || t.ownFileIdCeiling.Load() != ceiling {
@@ -1093,6 +1102,12 @@ func raiseFileIdCeiling(v *atomic.Uint64, ceiling uint64) {
 // goes on when the id shows that file ids were handed out without a record.
 const unrecordedFileIdMargin = 1 << 24
 
+// fileIdLimit is where the file ids a master hands out end. Neither sequencer
+// gets there: snowflake ids are positive int64s, and counting to it takes
+// centuries. A needle id at or past it was written under a fid the client made
+// up, or read from a corrupt index, and following it would use the ids up.
+const fileIdLimit = 1 << 63
+
 // ReportMaxFileKey takes the largest needle id a volume server holds. One at
 // or past the recorded ceiling was handed out by a master that kept no record,
 // as the masters did before the ceiling existed, and so may others above it
@@ -1101,11 +1116,18 @@ const unrecordedFileIdMargin = 1 << 24
 // recorded count: the one this master recorded since may already have passed
 // ids that a master in between, or before it took over, handed out.
 func (t *Topology) ReportMaxFileKey(reporter string, key uint64) {
+	// following one this close to the limit would leave no ids to hand out
+	if limit := uint64(fileIdLimit - unrecordedFileIdMargin - 2*fileIdCeilingStep); key >= limit {
+		if prev, seen := t.ignoredFileKeys.Swap(reporter, key); !seen || prev.(uint64) != key {
+			glog.Warningf("ignore max file key %d reported by volume server %s: past %d, a needle id no master hands out", key, reporter, limit)
+		}
+		return
+	}
 	ceiling := t.fileIdCeiling.Load()
 	if _, known := t.fileKeyReporters.LoadOrStore(reporter, struct{}{}); !known {
 		ceiling = t.othersFileIdCeiling.Load()
 	}
-	if key > 0 && key >= ceiling && key < math.MaxUint64-unrecordedFileIdMargin {
+	if key > 0 && key >= ceiling {
 		key += unrecordedFileIdMargin
 	}
 	t.Sequence.SetMax(key)
@@ -1120,6 +1142,7 @@ func (t *Topology) GetVolumeLayout(collectionName string, rp *super_block.Replic
 	return t.collectionMap.Get(collectionName, func() interface{} {
 		c := NewCollection(collectionName, t.volumeSizeLimit, t.replicationAsMin)
 		c.maxWritableVolumes = t.maxWritableVolumes
+		c.writableChanges = t.writableChanges
 		return c
 	}).(*Collection).GetOrCreateVolumeLayout(rp, ttl, diskType)
 }
@@ -1160,11 +1183,32 @@ func (t *Topology) DecayQuietVolumeSizes() {
 	}
 }
 
+func (s *VolumeLayoutStats) Add(other VolumeLayoutStats) {
+	s.TotalSize += other.TotalSize
+	s.UsedSize += other.UsedSize
+	s.LogicalUsedSize += other.LogicalUsedSize
+	s.FileCount += other.FileCount
+}
+
 // CollectionVolumeStats aggregates stats across all volume layouts and EC
 // volumes of one collection, or across every collection when collectionName is
 // empty.
 func (t *Topology) CollectionVolumeStats(collectionName string) *VolumeLayoutStats {
 	ret := &VolumeLayoutStats{}
+	for _, stats := range t.volumeStatsByCollection(collectionName) {
+		ret.Add(stats)
+	}
+	return ret
+}
+
+// VolumeStatsByCollection is CollectionVolumeStats of every collection, from
+// one walk of the topology.
+func (t *Topology) VolumeStatsByCollection() map[string]VolumeLayoutStats {
+	return t.volumeStatsByCollection("")
+}
+
+func (t *Topology) volumeStatsByCollection(collectionName string) map[string]VolumeLayoutStats {
+	ret := make(map[string]VolumeLayoutStats)
 	var collections []*Collection
 	if collectionName == "" {
 		for _, c := range t.collectionMap.Items() {
@@ -1174,21 +1218,19 @@ func (t *Topology) CollectionVolumeStats(collectionName string) *VolumeLayoutSta
 		collections = append(collections, c)
 	}
 	for _, c := range collections {
+		stats := ret[c.Name]
 		for _, vl := range c.GetAllVolumeLayouts() {
-			stats := vl.Stats()
-			ret.TotalSize += stats.TotalSize
-			ret.UsedSize += stats.UsedSize
-			ret.LogicalUsedSize += stats.LogicalUsedSize
-			ret.FileCount += stats.FileCount
+			stats.Add(*vl.Stats())
 		}
+		ret[c.Name] = stats
 	}
 	// EC volumes live outside collectionMap, so a collection whose volumes are
 	// all encoded has no layout left to report them
-	ecStats := t.CollectionEcVolumeStats(collectionName)
-	ret.TotalSize += ecStats.TotalSize
-	ret.UsedSize += ecStats.UsedSize
-	ret.LogicalUsedSize += ecStats.LogicalUsedSize
-	ret.FileCount += ecStats.FileCount
+	for name, ecStats := range t.ecVolumeStatsByCollection(collectionName) {
+		stats := ret[name]
+		stats.Add(ecStats)
+		ret[name] = stats
+	}
 	return ret
 }
 

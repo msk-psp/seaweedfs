@@ -116,6 +116,80 @@ func doLimit(circuitBreaker *CircuitBreaker, routineCount int, r *http.Request, 
 	return successCounter
 }
 
+// limitBucket charges a bucket the route did not name, and keeps the
+// breaker's rule that bucket limits apply only while it is enabled globally.
+func TestLimitBucket(t *testing.T) {
+	const tableBucket = "rows-bucket"
+	const charge int64 = 50 << 20
+	newCB := func(globalEnabled bool, bucketActions map[string]int64) *CircuitBreaker {
+		cb := &CircuitBreaker{counters: make(map[string]*int64), limitations: make(map[string]int64)}
+		cfg := &s3_pb.S3CircuitBreakerConfig{
+			Buckets: map[string]*s3_pb.S3CircuitBreakerOptions{tableBucket: {Enabled: true, Actions: bucketActions}},
+		}
+		if globalEnabled {
+			cfg.Global = &s3_pb.S3CircuitBreakerOptions{Enabled: true, Actions: map[string]int64{
+				s3_constants.Concat(action, s3_constants.LimitTypeCount): 1000,
+			}}
+		}
+		if err := cb.loadCircuitBreakerConfig(cfg); err != nil {
+			t.Fatal(err)
+		}
+		return cb
+	}
+
+	t.Run("bucket limits need the global breaker", func(t *testing.T) {
+		cb := newCB(false, map[string]int64{s3_constants.Concat(action, s3_constants.LimitTypeCount): 0})
+		release, errCode := cb.limitBucket(tableBucket, action, charge)
+		defer release()
+		if errCode != s3err.ErrNone {
+			t.Fatalf("errCode = %v, want none while the breaker is disabled", errCode)
+		}
+	})
+
+	t.Run("bytes limit", func(t *testing.T) {
+		cb := newCB(true, map[string]int64{s3_constants.Concat(action, s3_constants.LimitTypeBytes): charge + 10})
+		release, errCode := cb.limitBucket(tableBucket, action, charge)
+		if errCode != s3err.ErrNone {
+			t.Fatalf("first request: errCode = %v", errCode)
+		}
+		rejected, errCode := cb.limitBucket(tableBucket, action, charge)
+		rejected()
+		if errCode != s3err.ErrRequestBytesExceed {
+			t.Fatalf("second request: errCode = %v, want ErrRequestBytesExceed", errCode)
+		}
+		small, errCode := cb.limitBucket(tableBucket, action, 10)
+		if errCode != s3err.ErrNone {
+			t.Fatalf("a 10-byte request: errCode = %v", errCode)
+		}
+		small()
+		release()
+		again, errCode := cb.limitBucket(tableBucket, action, charge)
+		if errCode != s3err.ErrNone {
+			t.Fatalf("after release: errCode = %v", errCode)
+		}
+		again()
+	})
+
+	t.Run("count limit", func(t *testing.T) {
+		cb := newCB(true, map[string]int64{s3_constants.Concat(action, s3_constants.LimitTypeCount): 1})
+		release, errCode := cb.limitBucket(tableBucket, action, charge)
+		if errCode != s3err.ErrNone {
+			t.Fatalf("first request: errCode = %v", errCode)
+		}
+		defer release()
+		rejected, errCode := cb.limitBucket(tableBucket, action, charge)
+		rejected()
+		if errCode != s3err.ErrTooManyRequest {
+			t.Fatalf("second request: errCode = %v, want ErrTooManyRequest", errCode)
+		}
+		other, errCode := cb.limitBucket("other-bucket", action, charge)
+		other()
+		if errCode != s3err.ErrNone {
+			t.Fatalf("another bucket: errCode = %v, want none", errCode)
+		}
+	})
+}
+
 // TestLimitInterceptor verifies the optional request interceptor: it is a no-op
 // when nil, runs ahead of the (disabled) breaker logic, and can either reject a
 // request or pass it through to the wrapped handler.
@@ -568,6 +642,51 @@ func TestDeletingTheCircuitBreakerConfigResetsIt(t *testing.T) {
 	}
 	if s3a.cb.Enabled || len(s3a.cb.limitations) != 0 {
 		t.Errorf("config not reset: enabled=%v limitations=%v", s3a.cb.Enabled, s3a.cb.limitations)
+	}
+}
+
+// "s3.circuitBreaker -global" enables the global config without a global
+// limit, and that is enough for the bucket limits to apply.
+func TestBucketLimitsNeedOnlyTheGlobalSwitch(t *testing.T) {
+	s3a := &S3ApiServer{cb: &CircuitBreaker{counters: make(map[string]*int64), limitations: make(map[string]int64)}}
+	entry := &filer_pb.Entry{
+		Name: s3_constants.CircuitBreakerConfigFile,
+		// As the shell writes it after "-buckets b -type Count -actions Write -values 1" and "-global".
+		Content: []byte(`{"global": {"enabled": true, "actions": {}}, "buckets": {"b": {"enabled": true, "actions": {"Write:Count": "1"}}}}`),
+	}
+	if err := s3a.onCircuitBreakerConfigChange(s3_constants.CircuitBreakerConfigDir, nil, entry); err != nil {
+		t.Fatal(err)
+	}
+
+	var h http.HandlerFunc
+	put := func(bucket string) int {
+		r := mux.SetURLVars(httptest.NewRequest(http.MethodPut, "/"+bucket+"/k", nil), map[string]string{"bucket": bucket})
+		w := httptest.NewRecorder()
+		h(w, r)
+		return w.Code
+	}
+	var nested bool
+	var toB, toOther int
+	h, _ = s3a.cb.Limit(func(w http.ResponseWriter, r *http.Request) {
+		if nested {
+			return
+		}
+		// This write holds the only slot of bucket b.
+		nested = true
+		toB, toOther = put("b"), put("other")
+	}, s3_constants.ACTION_WRITE)
+
+	if code := put("b"); code != http.StatusOK {
+		t.Fatalf("first write to b: %d", code)
+	}
+	if toB != http.StatusServiceUnavailable {
+		t.Errorf("second write to b: %d, want %d", toB, http.StatusServiceUnavailable)
+	}
+	if toOther != http.StatusOK {
+		t.Errorf("write to another bucket: %d, want %d", toOther, http.StatusOK)
+	}
+	if code := put("b"); code != http.StatusOK {
+		t.Errorf("write to b after the first one ended: %d", code)
 	}
 }
 

@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"math"
 	"net/http"
 	"slices"
 	"strconv"
@@ -27,25 +26,28 @@ import (
 )
 
 var handlers = map[string]func(*Server, http.ResponseWriter, *http.Request){
-	"CreateVectorBucket":       (*Server).handleCreateVectorBucket,
-	"GetVectorBucket":          (*Server).handleGetVectorBucket,
-	"ListVectorBuckets":        (*Server).handleListVectorBuckets,
-	"DeleteVectorBucket":       (*Server).handleDeleteVectorBucket,
-	"PutVectorBucketPolicy":    (*Server).handlePutVectorBucketPolicy,
-	"GetVectorBucketPolicy":    (*Server).handleGetVectorBucketPolicy,
-	"DeleteVectorBucketPolicy": (*Server).handleDeleteVectorBucketPolicy,
-	"CreateIndex":              (*Server).handleCreateIndex,
-	"GetIndex":                 (*Server).handleGetIndex,
-	"ListIndexes":              (*Server).handleListIndexes,
-	"DeleteIndex":              (*Server).handleDeleteIndex,
-	"PutVectors":               (*Server).handlePutVectors,
-	"GetVectors":               (*Server).handleGetVectors,
-	"ListVectors":              (*Server).handleListVectors,
-	"DeleteVectors":            (*Server).handleDeleteVectors,
-	"QueryVectors":             (*Server).handleQueryVectors,
-	"TagResource":              (*Server).handleTagResource,
-	"UntagResource":            (*Server).handleUntagResource,
-	"ListTagsForResource":      (*Server).handleListTagsForResource,
+	"CreateVectorBucket":              (*Server).handleCreateVectorBucket,
+	"GetVectorBucket":                 (*Server).handleGetVectorBucket,
+	"ListVectorBuckets":               (*Server).handleListVectorBuckets,
+	"DeleteVectorBucket":              (*Server).handleDeleteVectorBucket,
+	"PutVectorBucketPolicy":           (*Server).handlePutVectorBucketPolicy,
+	"GetVectorBucketPolicy":           (*Server).handleGetVectorBucketPolicy,
+	"DeleteVectorBucketPolicy":        (*Server).handleDeleteVectorBucketPolicy,
+	"PutVectorBucketDefaultIndexMode": (*Server).handlePutVectorBucketDefaultIndexMode,
+	"CreateIndex":                     (*Server).handleCreateIndex,
+	"UpdateMetadataConfiguration":     (*Server).handleUpdateMetadataConfiguration,
+	"GetIndex":                        (*Server).handleGetIndex,
+	"ListIndexes":                     (*Server).handleListIndexes,
+	"DeleteIndex":                     (*Server).handleDeleteIndex,
+	"UpdateIndexMode":                 (*Server).handleUpdateIndexMode,
+	"PutVectors":                      (*Server).handlePutVectors,
+	"GetVectors":                      (*Server).handleGetVectors,
+	"ListVectors":                     (*Server).handleListVectors,
+	"DeleteVectors":                   (*Server).handleDeleteVectors,
+	"QueryVectors":                    (*Server).handleQueryVectors,
+	"TagResource":                     (*Server).handleTagResource,
+	"UntagResource":                   (*Server).handleUntagResource,
+	"ListTagsForResource":             (*Server).handleListTagsForResource,
 }
 
 // lance table ids put indexes under a "vector" namespace inside their bucket.
@@ -221,6 +223,8 @@ func vectorErr(w http.ResponseWriter, r *http.Request, arns vectorBucketARNs, er
 		writeError(w, http.StatusNotFound, "NotFoundException", msg)
 	case codes.InvalidArgument, codes.FailedPrecondition, codes.OutOfRange:
 		writeError(w, http.StatusBadRequest, "ValidationException", msg)
+	case codes.Aborted:
+		writeError(w, http.StatusConflict, "ConflictException", msg)
 	case codes.PermissionDenied, codes.Unauthenticated:
 		writeError(w, http.StatusForbidden, "AccessDeniedException", "access denied")
 	case codes.Unavailable:
@@ -344,6 +348,7 @@ func (s *Server) handleGetVectorBucket(w http.ResponseWriter, r *http.Request) {
 		VectorBucketArn:  s.vectorBucketArn(arns.bucket),
 		VectorBucketName: arns.bucket,
 		CreationTime:     record.CreatedAt,
+		DefaultIndexMode: indexModeEnhanced,
 	}
 	if cfg, ok := record.EncryptionConfiguration["sseAlgorithm"]; ok {
 		bucket.EncryptionConfiguration = map[string]interface{}{"sseType": cfg}
@@ -1127,6 +1132,7 @@ func (s *Server) handleCreateIndex(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "ValidationException", err.Error())
 		return
 	}
+	textFields := textSearchFields(req.MetadataConfiguration)
 	if err := s3tables.ValidateTagsWithLimit(req.Tags, maxResourceTags); err != nil {
 		writeError(w, http.StatusBadRequest, "ValidationException", err.Error())
 		return
@@ -1141,6 +1147,12 @@ func (s *Server) handleCreateIndex(w http.ResponseWriter, r *http.Request) {
 	if len(req.Tags) > 0 {
 		if _, err := s.authorizeVectorTags(r.Context(), r, "s3vectors:TagResource", arns.bucket, arns.index, setTags(req.Tags)); err != nil {
 			catalogErr(w, err)
+			return
+		}
+	}
+	if len(textFields) > 0 {
+		if err := s.checkTextSearchEngines(r.Context(), arns); err != nil {
+			vectorErr(w, r, arns, err)
 			return
 		}
 	}
@@ -1163,6 +1175,10 @@ func (s *Server) handleCreateIndex(w http.ResponseWriter, r *http.Request) {
 		keys, _ := json.Marshal(nonFilterable)
 		metadata["nonFilterableMetadataKeys"] = string(keys)
 	}
+	if len(textFields) > 0 {
+		metadata["textSearch"] = "true"
+		metadata["textSearchConfigurations"] = textSearchRecord(textFields)
+	}
 	var existing map[string]interface{}
 	getErr := s.internalCatalog(r.Context(), "GetTable", &s3tables.GetTableRequest{
 		TableBucketARN: s.s3tablesArn(arns.bucket),
@@ -1183,9 +1199,11 @@ func (s *Server) handleCreateIndex(w http.ResponseWriter, r *http.Request) {
 		slices.Sort(nonFilterable)
 		meta, _ := existing["metadata"].(map[string]interface{})
 		full, _ := meta["fullMetadata"].(map[string]interface{})
+		storedText, _ := full["textSearchConfigurations"].(string)
 		if full["initializing"] != "true" || index.Dimension != req.Dimension ||
 			storedMetric != metric ||
-			!slices.Equal(storedKeys, nonFilterable) {
+			!slices.Equal(storedKeys, nonFilterable) ||
+			storedText != textSearchRecord(textFields) {
 			writeError(w, http.StatusConflict, "ConflictException", fmt.Sprintf("index %s already exists", arns.index))
 			return
 		}
@@ -1242,6 +1260,7 @@ func (s *Server) handleCreateIndex(w http.ResponseWriter, r *http.Request) {
 		Dimension:                 uint32(req.Dimension),
 		DistanceMetric:            metric,
 		NonFilterableMetadataKeys: nonFilterable,
+		TextSearchFields:          textFields,
 	})
 	if err != nil {
 		if !created {
@@ -1292,6 +1311,9 @@ func (s *Server) handleCreateIndex(w http.ResponseWriter, r *http.Request) {
 		catalogErr(w, err)
 		return
 	}
+	if len(textFields) == 0 {
+		s.markRacedTextSearch(r.Context(), arns)
+	}
 	writeJSON(w, http.StatusOK, &CreateIndexResponse{IndexArn: s.indexArn(arns.bucket, arns.index)})
 }
 
@@ -1317,6 +1339,7 @@ func indexFromRecord(s *Server, bucket, name string, m map[string]interface{}) *
 		IndexName:        name,
 		VectorBucketName: bucket,
 		DataType:         "float32",
+		IndexMode:        indexModeEnhanced,
 	}
 	if created, ok := m["createdAt"].(string); ok {
 		idx.CreationTime, _ = time.Parse(time.RFC3339, created)
@@ -1373,7 +1396,23 @@ func (s *Server) handleGetIndex(w http.ResponseWriter, r *http.Request) {
 		catalogErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, &GetIndexResponse{Index: indexFromRecord(s, arns.bucket, arns.index, resp)})
+	idx := indexFromRecord(s, arns.bucket, arns.index, resp)
+	if hasTextSearch(resp) {
+		fields, err := s.vectors.TextSearchFields(r.Context(), &vector_pb.TextSearchFieldsRequest{Table: tableID(arns.bucket, arns.index)})
+		switch {
+		case err == nil:
+			addTextSearchConfigurations(idx, fields.Fields)
+		case status.Code(err) == codes.NotFound && indexInitializing(resp):
+			// CreateIndex is still making the table; it has no fields yet.
+		default:
+			if status.Code(err) == codes.Unimplemented {
+				err = status.Error(codes.Unavailable, "text-search fields require an updated vector engine")
+			}
+			vectorErr(w, r, arns, err)
+			return
+		}
+	}
+	writeJSON(w, http.StatusOK, &GetIndexResponse{Index: idx})
 }
 
 func (s *Server) handleListIndexes(w http.ResponseWriter, r *http.Request) {
@@ -2157,7 +2196,21 @@ func (s *Server) handleQueryVectors(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "ValidationException", err.Error())
 		return
 	}
+	if err := checkQueryTexts(req.QueryTexts); err != nil {
+		writeError(w, http.StatusBadRequest, "ValidationException", err.Error())
+		return
+	}
+	if indexedOnly && len(req.QueryTexts) > 0 {
+		writeError(w, http.StatusBadRequest, "ValidationException",
+			fmt.Sprintf("%s indexed-only does not apply to queryTexts", searchModeHeader))
+		return
+	}
 	arns, err := s.resolveIndexARNs(req.VectorBucketName, req.VectorBucketArn, req.IndexName, req.IndexArn)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "ValidationException", err.Error())
+		return
+	}
+	page, err := parseQueryPage(req.NextToken)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "ValidationException", err.Error())
 		return
@@ -2166,8 +2219,8 @@ func (s *Server) handleQueryVectors(w http.ResponseWriter, r *http.Request) {
 	if req.QueryVector != nil {
 		queryVector = req.QueryVector.Float32
 	}
-	if len(queryVector) == 0 {
-		writeError(w, http.StatusBadRequest, "ValidationException", "queryVector is required")
+	if len(queryVector) == 0 && len(req.QueryTexts) == 0 {
+		writeError(w, http.StatusBadRequest, "ValidationException", "a request must include queryVector, queryTexts, or both")
 		return
 	}
 	if req.TopK <= 0 || req.TopK > vectorsMaxTopK {
@@ -2179,9 +2232,19 @@ func (s *Server) handleQueryVectors(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "ValidationException", err.Error())
 		return
 	}
+	if err := checkQueryMode(req.QueryMode); err != nil {
+		writeError(w, http.StatusBadRequest, "ValidationException", err.Error())
+		return
+	}
 	if _, err := s.authorizeVector(r.Context(), r, "s3vectors:QueryVectors", arns.bucket, arns.index); err != nil {
 		catalogErr(w, err)
 		return
+	}
+	if len(req.QueryTexts) > 0 || len(req.Filter) > 0 || req.ReturnMetadata {
+		if _, err := s.authorizeVector(r.Context(), r, "s3vectors:GetVectors", arns.bucket, arns.index); err != nil {
+			catalogErr(w, err)
+			return
+		}
 	}
 	record, err := s.indexRecord(r.Context(), arns.bucket, arns.index)
 	if err != nil {
@@ -2189,7 +2252,7 @@ func (s *Server) handleQueryVectors(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	idx := indexFromRecord(s, arns.bucket, arns.index, record)
-	if int32(len(queryVector)) != idx.Dimension {
+	if req.QueryVector != nil && int32(len(queryVector)) != idx.Dimension {
 		writeError(w, http.StatusBadRequest, "ValidationException",
 			fmt.Sprintf("queryVector has %d dimensions, the index declares %d", len(queryVector), idx.Dimension))
 		return
@@ -2205,27 +2268,53 @@ func (s *Server) handleQueryVectors(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "ValidationException", err.Error())
 		return
 	}
-	resp, err := s.queryVectors(w, r, &vector_pb.QueryVectorsRequest{
+	query := &vector_pb.QueryVectorsRequest{
 		Table:          tableID(arns.bucket, arns.index),
 		QueryVector:    queryVector,
 		TopK:           uint32(req.TopK),
 		Filter:         filter,
 		ReturnMetadata: req.ReturnMetadata,
 		ReturnDistance: req.ReturnDistance,
-	}, indexedOnly)
+	}
+	digest := queryDigest(identityOf(r), arns.bucket+"/"+arns.index, idx.CreationTime, &req, indexedOnly)
+	if page != nil {
+		query.Table.Version = page.Version
+		query.PageLease = page.Lease
+		query.RequestDigest = digest
+		query.PageOffset = uint32(page.Offset)
+		query.PageSize = queryPageSize
+	} else if req.TopK > queryPageSize {
+		query.PageLeaseSeconds = uint32(queryPageLease / time.Second)
+		query.RequestDigest = digest
+		query.PageSize = queryPageSize
+	}
+	if len(req.QueryTexts) > 0 {
+		s.queryTextVectors(w, r, arns, metric, &req, query, page, hasTextSearch(record))
+		return
+	}
+	resp, err := s.queryVectors(w, r, query, indexedOnly)
+	if page != nil {
+		switch {
+		case pageLeaseRefused(err):
+			writeError(w, http.StatusBadRequest, "ValidationException", "nextToken has expired or does not match this request")
+			return
+		case err == nil:
+			if resp.Version != page.Version {
+				err = status.Error(codes.Unavailable, "paged queries require an updated vector engine")
+			}
+		}
+	} else if err == nil && query.PageLeaseSeconds > 0 {
+		page, err = firstPage(resp.Version, resp.PageLease, len(resp.Vectors), resp.TotalHits)
+	}
 	if err != nil {
 		vectorErr(w, r, arns, err)
 		return
 	}
-	out := &QueryVectorsResponse{DistanceMetric: metric, Vectors: []*QueryOutputVector{}}
+	out := &QueryVectorsResponse{DistanceMetric: metric, NextToken: page.next(len(resp.Vectors), resp.TotalHits), Vectors: []*QueryOutputVector{}}
 	for _, v := range resp.Vectors {
 		o := &QueryOutputVector{Key: v.Key}
 		if req.ReturnDistance {
-			d := v.Distance
-			if metric == "euclidean" {
-				// Lance's L2 distance is the square of the Euclidean distance.
-				d = float32(math.Sqrt(math.Max(0, float64(d))))
-			}
+			d := reportedDistance(metric, v.Distance)
 			o.Distance = &d
 		}
 		if req.ReturnMetadata {

@@ -264,13 +264,7 @@ func (s3a *S3ApiServer) PutObjectHandler(w http.ResponseWriter, r *http.Request)
 			dirContent, readErr = io.ReadAll(io.LimitReader(dataReader, maxDirectoryMarkerContentSize+1))
 			if readErr != nil {
 				glog.Errorf("PutObjectHandler: failed to read directory marker content %s/%s: %v", bucket, object, readErr)
-				if strings.Contains(readErr.Error(), s3err.ErrMsgContentSha256Mismatch) {
-					s3err.WriteErrorResponse(w, r, s3err.ErrContentSHA256Mismatch)
-				} else if errors.Is(readErr, errDecodedLengthExceeded) {
-					s3err.WriteErrorResponse(w, r, s3err.ErrInvalidRequest)
-				} else {
-					s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
-				}
+				s3err.WriteErrorResponse(w, r, mapChunkedUploadErrorToS3Error(r.Context(), readErr))
 				return
 			}
 			if len(dirContent) > maxDirectoryMarkerContentSize {
@@ -698,6 +692,8 @@ func (s3a *S3ApiServer) newPutChunkedUploadOption(r *http.Request, bucket, objec
 		// A body that crawls below the minimum rate is cut and answered as
 		// SlowDown, so the gateway does not hold chunk buffers on it.
 		BodyDeadline: true,
+		// putToFiler hashes the body itself, before any SSE encryption.
+		SkipMd5Hash: true,
 	}
 }
 
@@ -2119,9 +2115,11 @@ func mapChunkedUploadErrorToS3Error(reqCtx context.Context, err error) s3err.Err
 		return s3err.ErrContentSHA256Mismatch
 	case strings.Contains(err.Error(), s3err.ErrMsgPayloadChecksumMismatch):
 		return s3err.ErrInvalidDigest
+	case strings.Contains(err.Error(), s3err.ErrMsgChunkSignatureMismatch):
+		return s3err.ErrSignatureDoesNotMatch
 	case errors.Is(err, operation.ErrTruncatedBody):
 		return s3err.ErrIncompleteBody
-	case errors.Is(err, errDecodedLengthExceeded):
+	case errors.Is(err, errDecodedLengthExceeded), errors.Is(err, errTrailerTooLong):
 		return s3err.ErrInvalidRequest
 	case operation.IsUploadOverloaded(err), errors.Is(err, operation.ErrUploadStalled):
 		// The volumes are short of upload budget, or a stalled write used up
@@ -3038,6 +3036,25 @@ func parseConditionalHeaders(r *http.Request) (conditionalHeaders, s3err.ErrorCo
 	return headers, s3err.ErrNone
 }
 
+// parseConditionalHeadersForReads extracts the conditional headers of a GET or
+// HEAD. Like S3, a read ignores an If-Modified-Since or If-Unmodified-Since that
+// is not an HTTP-date, and an If-Modified-Since later than now.
+func parseConditionalHeadersForReads(r *http.Request) conditionalHeaders {
+	headers := conditionalHeaders{
+		ifMatch:     r.Header.Get(s3_constants.IfMatch),
+		ifNoneMatch: r.Header.Get(s3_constants.IfNoneMatch),
+	}
+	if t, err := parseHTTPDate(r.Header.Get(s3_constants.IfModifiedSince)); err == nil && !t.After(time.Now()) {
+		headers.ifModifiedSince = t
+	}
+	if t, err := parseHTTPDate(r.Header.Get(s3_constants.IfUnmodifiedSince)); err == nil {
+		headers.ifUnmodifiedSince = t
+	}
+	headers.isSet = headers.ifMatch != "" || headers.ifNoneMatch != "" ||
+		!headers.ifModifiedSince.IsZero() || !headers.ifUnmodifiedSince.IsZero()
+	return headers
+}
+
 // S3ApiServer implements EntryGetter interface
 func (s3a *S3ApiServer) getObjectETag(entry *filer_pb.Entry) string {
 	return objectETag(entry)
@@ -3325,10 +3342,7 @@ func (s3a *S3ApiServer) checkConditionalHeadersForReads(r *http.Request, bucket,
 	// Fast path: if no conditional headers are present, skip object resolution entirely.
 	// This avoids expensive lookups (especially getLatestObjectVersion retries in versioned buckets)
 	// for the common case where no conditions are specified.
-	headers, errCode := parseConditionalHeaders(r)
-	if errCode != s3err.ErrNone {
-		return ConditionalHeaderResult{ErrorCode: errCode}
-	}
+	headers := parseConditionalHeadersForReads(r)
 	if !headers.isSet {
 		return ConditionalHeaderResult{ErrorCode: s3err.ErrNone, Entry: nil}
 	}

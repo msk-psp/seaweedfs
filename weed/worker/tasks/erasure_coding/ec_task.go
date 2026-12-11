@@ -7,9 +7,11 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/ec"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
@@ -67,6 +69,11 @@ type ErasureCodingTask struct {
 	// with, read back off the EC context. Every holder must report serving the
 	// same one before the source volume may be deleted.
 	encodedBlockSize int64
+
+	// encodedDataShards/encodedParityShards are the ratio WriteEcFiles actually
+	// encoded with, read back off the EC context. 0 until shards are generated.
+	encodedDataShards   int
+	encodedParityShards int
 
 	// shardGenTsNs is the generation this attempt stamped into the .vif of the
 	// shards it encoded (encodeTsNs, or the local fallback timestamp on the
@@ -680,9 +687,10 @@ func (t *ErasureCodingTask) generateEcShardsLocally(localFiles map[string]string
 	if err != nil {
 		return nil, fmt.Errorf("failed to generate EC shard files: %w", err)
 	}
-	// The layout the shards were actually written in, for the holder agreement
-	// check before the source is deleted.
+	// The layout the shards were actually written in, for the checks that gate
+	// deleting the source: holder agreement and recoverability.
 	t.encodedBlockSize = ecCtx.BlockSize
+	t.encodedDataShards, t.encodedParityShards = ecCtx.DataShards, ecCtx.ParityShards
 	// Persist the bitrot checksum sidecar (generation 0) alongside the shards so
 	// it travels with them during distribution. Protection was asked for, and
 	// this write is orders of magnitude smaller than the shards that just
@@ -856,7 +864,10 @@ func (t *ErasureCodingTask) verifyEcShardsBeforeDelete(ctx context.Context) erro
 		return fmt.Errorf("no destinations to verify; shardAssignment is empty")
 	}
 
-	totalShards := int(t.dataShards + t.parityShards)
+	// Recoverability is a property of the encode, not of the request: this path
+	// encodes with the EC context's ratio even when the job asked for another,
+	// and a rebuild needs that many distinct shards of that layout.
+	totalShards := t.encodedDataShards + t.encodedParityShards
 	union, perServer := erasure_coding.VerifyShardsAcrossServers(ctx, t.volumeID, servers, t.grpcDialOption)
 
 	summary := erasure_coding.SummarizeShardInventory(perServer)
@@ -867,7 +878,7 @@ func (t *ErasureCodingTask) verifyEcShardsBeforeDelete(ctx context.Context) erro
 		"per_server":    summary,
 	}).Info("EC shard inventory before source deletion")
 
-	degraded, err := erasure_coding.RequireRecoverableShardSet(t.volumeID, union, int(t.dataShards), totalShards)
+	degraded, err := erasure_coding.RequireRecoverableShardSet(t.volumeID, union, t.encodedDataShards, totalShards)
 	if err != nil {
 		t.GetLogger().WithFields(map[string]interface{}{
 			"volume_id":  t.volumeID,
@@ -912,22 +923,38 @@ func (t *ErasureCodingTask) verifyEcShardsBeforeDelete(ctx context.Context) erro
 	return nil
 }
 
-// deleteOriginalVolume deletes the original volume and all its replicas from all servers
+// deleteOriginalVolume deletes the original volume from the replicas detection
+// planned and from any other server the master lists with a regular copy now:
+// one that was down at detection, or a copy repaired in since. It then waits
+// for the master to list no regular copy. Without master addresses only the
+// planned replicas are known.
 func (t *ErasureCodingTask) deleteOriginalVolume(ctx context.Context) error {
 	// Get replicas from task parameters (set during detection)
-	replicas := t.getReplicas()
+	planned := t.getReplicas()
 
-	if len(replicas) == 0 {
+	if len(planned) == 0 {
 		glog.Warningf("No replicas found for volume %d, falling back to source server only", t.volumeID)
-		replicas = []string{t.server}
+		planned = []string{t.server}
+	}
+
+	var unplanned []string
+	if len(t.masterAddresses) > 0 {
+		current, err := pluginworker.LookupRegularVolumeLocations(ctx, t.masterAddresses, t.grpcDialOption, t.volumeID)
+		if err != nil {
+			return fmt.Errorf("look up current copies of volume %d: %w", t.volumeID, err)
+		}
+		unplanned = unplannedReplicas(planned, current)
+	} else {
+		glog.Warningf("EC volume %d: no master addresses, deleting only the replicas detection planned", t.volumeID)
 	}
 
 	// Empty stub replicas were already removed before distribute; skip them so
 	// VolumeDelete does not run on a server that now holds only EC shards.
-	replicas = replicasPendingDelete(replicas, t.emptyReplicasDeleted)
+	replicas := append(replicasPendingDelete(planned, t.emptyReplicasDeleted), unplanned...)
+	ecx := t.newEcxReader()
 	if len(replicas) == 0 {
 		glog.V(0).Infof("EC volume %d: all original replicas were empty stubs removed before distribute", t.volumeID)
-		return nil
+		return t.confirmNoRegularCopies(ctx, slices.Concat(planned, unplanned), ecx)
 	}
 
 	t.GetLogger().WithFields(map[string]interface{}{
@@ -948,14 +975,19 @@ func (t *ErasureCodingTask) deleteOriginalVolume(ctx context.Context) error {
 			"volume_id":      t.volumeID,
 		}).Info("Deleting volume from replica server")
 
-		err := operation.WithVolumeServerClient(false, pb.ServerAddress(replicaServer), t.grpcDialOption,
-			func(client volume_server_pb.VolumeServerClient) error {
-				_, err := client.VolumeDelete(ctx, &volume_server_pb.VolumeDeleteRequest{
-					VolumeId:  t.volumeID,
-					OnlyEmpty: false, // Force delete since we've created EC shards
+		var err error
+		if slices.Contains(unplanned, replicaServer) {
+			err = t.deleteUnplannedReplica(ctx, replicaServer, ecx)
+		} else {
+			err = operation.WithVolumeServerClient(false, pb.ServerAddress(replicaServer), t.grpcDialOption,
+				func(client volume_server_pb.VolumeServerClient) error {
+					_, err := client.VolumeDelete(ctx, &volume_server_pb.VolumeDeleteRequest{
+						VolumeId:  t.volumeID,
+						OnlyEmpty: false, // Force delete since we've created EC shards
+					})
+					return err
 				})
-				return err
-			})
+		}
 
 		if err != nil {
 			deleteErrors = append(deleteErrors, fmt.Sprintf("failed to delete volume %d from %s: %v", t.volumeID, replicaServer, err))
@@ -994,7 +1026,51 @@ func (t *ErasureCodingTask) deleteOriginalVolume(ctx context.Context) error {
 		"replica_servers": replicas,
 	}).Info("Successfully deleted volume from all replica servers")
 
-	return nil
+	return t.confirmNoRegularCopies(ctx, slices.Concat(planned, unplanned), ecx)
+}
+
+var (
+	regularCopyUnregisterAttempts = 10
+	regularCopyUnregisterInterval = 2 * time.Second
+)
+
+// confirmNoRegularCopies polls the master until it lists no regular copy of
+// the volume; a deleted copy unregisters with its server's next heartbeat. A
+// server first listed now is deleted like any copy outside the plan, and a
+// copy still listed after the wait fails the task.
+func (t *ErasureCodingTask) confirmNoRegularCopies(ctx context.Context, deleted []string, ecx *ec.EcxReader) error {
+	if len(t.masterAddresses) == 0 {
+		return nil
+	}
+	var remaining []pb.ServerAddress
+	var lookupErr error
+	for attempt := 0; attempt < regularCopyUnregisterAttempts; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(regularCopyUnregisterInterval):
+			}
+		}
+		remaining, lookupErr = pluginworker.LookupRegularVolumeLocations(ctx, t.masterAddresses, t.grpcDialOption, t.volumeID)
+		if lookupErr != nil {
+			continue
+		}
+		if len(remaining) == 0 {
+			return nil
+		}
+		for _, server := range unplannedReplicas(deleted, remaining) {
+			glog.Warningf("EC volume %d: regular copy on %s appeared during the delete", t.volumeID, server)
+			if err := t.deleteUnplannedReplica(ctx, server, ecx); err != nil {
+				return fmt.Errorf("failed to delete volume %d from %s: %w", t.volumeID, server, err)
+			}
+			deleted = append(deleted, server)
+		}
+	}
+	if lookupErr != nil {
+		return fmt.Errorf("confirm no regular copy of volume %d remains: %w", t.volumeID, lookupErr)
+	}
+	return fmt.Errorf("volume %d still has a regular copy on %v after deleting it", t.volumeID, remaining)
 }
 
 // getReplicas extracts regular .dat replica servers from unified sources.
@@ -1015,6 +1091,63 @@ func (t *ErasureCodingTask) getReplicas() []string {
 		replicas = append(replicas, source.Node)
 	}
 	return replicas
+}
+
+// unplannedReplicas returns the current regular copies on servers the
+// planned replicas do not name.
+func unplannedReplicas(planned []string, current []pb.ServerAddress) []string {
+	var unplanned []string
+	for _, server := range current {
+		if slices.ContainsFunc(planned, func(p string) bool { return server.Equals(pb.ServerAddress(p)) }) ||
+			slices.ContainsFunc(unplanned, func(u string) bool { return server.Equals(pb.ServerAddress(u)) }) {
+			continue
+		}
+		unplanned = append(unplanned, string(server))
+	}
+	return unplanned
+}
+
+// deleteUnplannedReplica deletes a regular copy this task never marked
+// readonly, so it may have taken writes during the encode. It is marked
+// readonly first and kept, failing the task, while it holds needles the EC
+// volume lacks. The mark is not persisted on a shard holder: persisting
+// rewrites <base>.vif, which a disk holding shards shares with the EC volume.
+func (t *ErasureCodingTask) deleteUnplannedReplica(ctx context.Context, server string, ecx *ec.EcxReader) error {
+	persist := !slices.ContainsFunc(ecx.Holders, pb.ServerAddress(server).Equals)
+	return operation.WithVolumeServerClient(false, pb.ServerAddress(server), t.grpcDialOption,
+		func(client volume_server_pb.VolumeServerClient) error {
+			if _, err := client.VolumeMarkReadonly(ctx, &volume_server_pb.VolumeMarkReadonlyRequest{VolumeId: t.volumeID, Persist: persist}); err != nil {
+				return err
+			}
+			missing, err := ec.NeedlesMissingFromEc(ctx, client, t.volumeID, t.collection, ecx)
+			if err != nil {
+				return err
+			}
+			if missing > 0 {
+				return fmt.Errorf("copy holds %d needles the EC volume lacks; kept readonly", missing)
+			}
+			// A restart since the mark reopens an unpersisted copy to writes.
+			status, err := client.VolumeStatus(ctx, &volume_server_pb.VolumeStatusRequest{VolumeId: t.volumeID})
+			if err != nil {
+				return err
+			}
+			if !status.GetIsReadOnly() {
+				return fmt.Errorf("copy became writable after its needles were checked; kept")
+			}
+			_, err = client.VolumeDelete(ctx, &volume_server_pb.VolumeDeleteRequest{VolumeId: t.volumeID})
+			return err
+		})
+}
+
+// newEcxReader reads the .ecx this task distributed from its shard targets.
+func (t *ErasureCodingTask) newEcxReader() *ec.EcxReader {
+	var holders []pb.ServerAddress
+	for _, target := range t.targets {
+		if target != nil && target.Node != "" && !slices.Contains(holders, pb.ServerAddress(target.Node)) {
+			holders = append(holders, pb.ServerAddress(target.Node))
+		}
+	}
+	return &ec.EcxReader{Holders: holders, VolumeId: t.volumeID, Collection: t.collection, DialOption: t.grpcDialOption}
 }
 
 // sweepEmptyReplicas deletes any original replica that is an empty 0-byte stub

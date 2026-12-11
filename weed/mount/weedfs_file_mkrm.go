@@ -174,7 +174,7 @@ func (wfs *WFS) Create(cancel <-chan struct{}, in *fuse.CreateIn, name string, o
 // Delete only the acknowledged placeholder. The filer compares and deletes it
 // under the same object lock as the gateway's conditional publication.
 func (wfs *WFS) rollbackFailedSSECreate(dirFullPath, entryFullPath util.FullPath, name string, inode uint64, openFh FileHandleId, placeholder *filer_pb.Entry) {
-	defer wfs.inodeToPath.Forget(inode, 1, nil, nil)
+	defer wfs.Forget(inode, 1)
 	defer wfs.ReleaseHandle(openFh)
 	if placeholder.GetCommitTsNs() == 0 {
 		// A filer without a revision cannot distinguish an identical re-create.
@@ -217,7 +217,7 @@ var createHandleVisible = func(fh *FileHandle) {}
 
 // openExistingForCreate answers a create whose name already exists: an
 // exclusive create fails, any other opens the entry, truncating it if asked.
-func (wfs *WFS) openExistingForCreate(ctx context.Context, in *fuse.CreateIn, entryFullPath util.FullPath, entry *filer_pb.Entry, out *fuse.CreateOut) fuse.Status {
+func (wfs *WFS) openExistingForCreate(ctx context.Context, in *fuse.CreateIn, entryFullPath util.FullPath, entry *filer_pb.Entry, out *fuse.CreateOut) (code fuse.Status) {
 	if entry == nil || entry.Attributes == nil {
 		return fuse.EIO
 	}
@@ -226,23 +226,19 @@ func (wfs *WFS) openExistingForCreate(ctx context.Context, in *fuse.CreateIn, en
 			entryFullPath, entry.Attributes.Uid, entry.Attributes.Gid, entry.Attributes.FileMode)
 		return fuse.Status(syscall.EEXIST)
 	}
-	if wfs.option.SSES3CSIWrite {
-		if sse := entry.SSEType(); sse != filer_pb.SSEType_NONE && sse != filer_pb.SSEType_SSE_S3 {
-			return fuse.ENOTSUP
-		}
-	}
+
 	inode := wfs.inodeToPath.Lookup(entryFullPath, entry.Attributes.Crtime, false, len(entry.HardLinkId) > 0, entry.Attributes.Inode, true)
+	defer func() {
+		// The kernel gets no entry with an error, so it never forgets this lookup.
+		if code != fuse.OK {
+			wfs.Forget(inode, 1)
+		}
+	}()
 	fileHandle, openFh, status := wfs.AcquireHandle(ctx, inode, in.Flags, in.Uid, in.Gid)
 	if status != fuse.OK {
 		return status
 	}
-	if wfs.option.SSES3CSIWrite {
-		if sse := fileHandle.GetEntry().sseType(); sse != filer_pb.SSEType_NONE && sse != filer_pb.SSEType_SSE_S3 {
-			wfs.ReleaseHandle(openFh)
-			wfs.inodeToPath.Forget(inode, 1, nil, nil)
-			return fuse.ENOTSUP
-		}
-	}
+
 	if in.Flags&syscall.O_TRUNC != 0 && in.Flags&fuse.O_ANYWRITE != 0 {
 		var code fuse.Status
 		if wfs.option.SSES3CSIWrite {
@@ -252,7 +248,6 @@ func (wfs *WFS) openExistingForCreate(ctx context.Context, in *fuse.CreateIn, en
 		}
 		if code != fuse.OK {
 			wfs.ReleaseHandle(openFh)
-			wfs.inodeToPath.Forget(inode, 1, nil, nil)
 			return code
 		}
 		wfs.outputHandleEntry(&out.EntryOut, inode, fileHandle)
@@ -260,11 +255,13 @@ func (wfs *WFS) openExistingForCreate(ctx context.Context, in *fuse.CreateIn, en
 	} else {
 		wfs.outputPbEntry(&out.EntryOut, inode, entry)
 	}
-	out.Fh = uint64(openFh)
-	out.OpenFlags = 0
-	if wfs.option.SSES3CSIWrite {
-		out.OpenFlags = fuse.FOPEN_DIRECT_IO
+	openFlags, sseStatus := wfs.encryptedOpenFlags(fileHandle, in.Flags)
+	if sseStatus != fuse.OK {
+		wfs.ReleaseHandle(openFh)
+		return sseStatus
 	}
+	out.Fh = uint64(openFh)
+	out.OpenFlags = openFlags
 	wfs.reportOpenPath(in.Flags, entryFullPath, entry)
 	return fuse.OK
 }
@@ -749,7 +746,7 @@ func (wfs *WFS) truncateEntry(ctx context.Context, entryFullPath util.FullPath, 
 		next.Content = nil
 		next.Chunks = nil
 		next.Attributes.FileSize = 0
-		next.Attributes.Md5 = nil
+		next.ClearContentDigest()
 		next.MarkRemoteCut()
 		next.ClearSSE()
 		truncNow := time.Now()

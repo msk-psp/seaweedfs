@@ -73,15 +73,10 @@ func (wfs *WFS) Open(cancel <-chan struct{}, in *fuse.OpenIn, out *fuse.OpenOut)
 	defer cancelFunc()
 	fileHandle, openFh, status = wfs.AcquireHandle(ctx, in.NodeId, in.Flags, in.Uid, in.Gid)
 	if status == fuse.OK {
-		sse := fileHandle.GetEntry().sseType()
-		if wfs.option.SSES3CSIWrite && sse != filer_pb.SSEType_NONE && sse != filer_pb.SSEType_SSE_S3 {
+		openFlags, sseStatus := wfs.encryptedOpenFlags(fileHandle, in.Flags)
+		if sseStatus != fuse.OK {
 			wfs.ReleaseHandle(openFh)
-			return fuse.ENOTSUP
-		}
-		encrypted := openFlagsToAccessMask(in.Flags)&fuse.R_OK != 0 && sse != filer_pb.SSEType_NONE
-		if encrypted && (sse != filer_pb.SSEType_SSE_S3 || wfs.option.SSES3Reader == nil) {
-			wfs.ReleaseHandle(openFh)
-			return fuse.ENOTSUP
+			return sseStatus
 		}
 		if wfs.option.SSES3CSIWrite && in.Flags&syscall.O_TRUNC != 0 && in.Flags&fuse.O_ANYWRITE != 0 {
 			if status := wfs.resizeCSIEncryptedFile(ctx, fileHandle, 0); status != fuse.OK {
@@ -90,16 +85,14 @@ func (wfs *WFS) Open(cancel <-chan struct{}, in *fuse.OpenIn, out *fuse.OpenOut)
 			}
 		}
 		out.Fh = uint64(openFh)
-		out.OpenFlags = 0
+		out.OpenFlags = openFlags
 		wfs.reportOpen(in.Flags, in.NodeId, fileHandle.GetEntry().GetEntry())
 
 		// For read-only opens, set FOPEN_KEEP_CACHE when the file's mtime
 		// has not changed since the last open.  This tells the kernel to
 		// preserve its existing page cache, avoiding redundant reads.
-		if encrypted || wfs.option.SSES3CSIWrite {
-			// Authorize each read with the gateway, including on a reopened inode.
-			out.OpenFlags = fuse.FOPEN_DIRECT_IO
-		} else if in.Flags&fuse.O_ANYWRITE == 0 {
+		// An encrypted file bypasses the page cache (encryptedOpenFlags).
+		if openFlags == 0 && in.Flags&fuse.O_ANYWRITE == 0 {
 			if entry := fileHandle.GetEntry(); entry != nil && entry.Attributes != nil {
 				wfs.applyKeepCacheFlag(in.NodeId, entry, out)
 			}
@@ -190,4 +183,26 @@ func (wfs *WFS) Release(cancel <-chan struct{}, in *fuse.ReleaseIn) {
 		}
 	}
 	wfs.ReleaseHandle(FileHandleId(in.Fh))
+}
+
+// encryptedOpenFlags decides an open of an S3-encrypted file. Reading needs
+// the gateway (-sseS3Read, SSE-S3 only). Any open bypasses the page cache:
+// the gateway authorizes each read, including on a reopened inode, and each
+// write must reach Write, which refuses it, rather than the page cache, where
+// -writebackCache would report it written.
+func (wfs *WFS) encryptedOpenFlags(fh *FileHandle, flags uint32) (uint32, fuse.Status) {
+	sse := fh.GetEntry().sseType()
+	if wfs.option.SSES3CSIWrite {
+		if sse != filer_pb.SSEType_NONE && sse != filer_pb.SSEType_SSE_S3 {
+			return 0, fuse.ENOTSUP
+		}
+		return fuse.FOPEN_DIRECT_IO, fuse.OK
+	}
+	if sse == filer_pb.SSEType_NONE {
+		return 0, fuse.OK
+	}
+	if openFlagsToAccessMask(flags)&fuse.R_OK != 0 && (sse != filer_pb.SSEType_SSE_S3 || wfs.option.SSES3Reader == nil) {
+		return 0, fuse.ENOTSUP
+	}
+	return fuse.FOPEN_DIRECT_IO, fuse.OK
 }
