@@ -16,6 +16,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -99,6 +100,12 @@ func (wfs *WFS) Create(cancel <-chan struct{}, in *fuse.CreateIn, name string, o
 		inode = wfs.inodeToPath.Lookup(entryFullPath, newEntry.Attributes.Crtime, false, false, inode, true)
 	}
 
+	var placeholder *filer_pb.Entry
+	if wfs.option.SSES3CSIWrite {
+		placeholder = proto.Clone(newEntry).(*filer_pb.Entry)
+		wfs.mapPbIdFromLocalToFiler(placeholder)
+	}
+
 	wfs.outputPbEntry(&out.EntryOut, inode, newEntry)
 
 	// For deferred creates, bypass AcquireHandle (which calls maybeReadEntry
@@ -148,10 +155,60 @@ func (wfs *WFS) Create(cancel <-chan struct{}, in *fuse.CreateIn, name string, o
 		}
 	}
 
+	if wfs.option.SSES3CSIWrite {
+		if code := wfs.resizeCSIEncryptedFile(ctx, fileHandle, 0); code != fuse.OK {
+			wfs.rollbackFailedSSECreate(dirFullPath, entryFullPath, name, inode, openFh, placeholder)
+			return code
+		}
+		wfs.outputHandleEntry(&out.EntryOut, inode, fileHandle)
+	}
 	out.Fh = uint64(openFh)
 	out.OpenFlags = 0
+	if wfs.option.SSES3CSIWrite {
+		out.OpenFlags = fuse.FOPEN_DIRECT_IO
+	}
 
 	return fuse.OK
+}
+
+// Delete only the acknowledged placeholder. The filer compares and deletes it
+// under the same object lock as the gateway's conditional publication.
+func (wfs *WFS) rollbackFailedSSECreate(dirFullPath, entryFullPath util.FullPath, name string, inode uint64, openFh FileHandleId, placeholder *filer_pb.Entry) {
+	defer wfs.Forget(inode, 1)
+	defer wfs.ReleaseHandle(openFh)
+	if placeholder.GetCommitTsNs() == 0 {
+		// A filer without a revision cannot distinguish an identical re-create.
+		wfs.inodeToPath.InvalidateChildrenCache(dirFullPath)
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	req := &filer_pb.ObjectTransactionRequest{
+		LockKey: string(entryFullPath), RouteKey: s3_constants.ObjectWriteRouteKeyPrefix + string(entryFullPath),
+		Condition: &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{
+			Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: placeholder,
+		}}},
+		Mutations:  []*filer_pb.ObjectMutation{{Type: filer_pb.ObjectMutation_DELETE, Directory: dirFullPath.Sanitized(), Name: name}},
+		Signatures: []int32{wfs.signature},
+	}
+	var resp *filer_pb.ObjectTransactionResponse
+	err := wfs.withFilerClient(ctx, false, wfs.filerRPCWait(), func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
+		var err error
+		resp, err = client.ObjectTransaction(ctx, req)
+		return err
+	})
+	if err != nil || resp == nil || resp.GetErrorCode() != filer_pb.FilerError_OK || resp.GetError() != "" {
+		wfs.inodeToPath.InvalidateChildrenCache(dirFullPath)
+	} else {
+		if wfs.metaCache != nil {
+			event := metadataDeleteEvent(string(dirFullPath), name, false)
+			event.TsNs = resp.GetLogTsNs()
+			if err := wfs.applyLocalMetadataEvent(ctx, event); err != nil {
+				wfs.inodeToPath.InvalidateChildrenCache(dirFullPath)
+			}
+		}
+		wfs.inodeToPath.RemovePathOf(inode, entryFullPath)
+	}
 }
 
 // createHandleVisible runs as soon as Create's handle can be found by other
@@ -169,6 +226,7 @@ func (wfs *WFS) openExistingForCreate(ctx context.Context, in *fuse.CreateIn, en
 			entryFullPath, entry.Attributes.Uid, entry.Attributes.Gid, entry.Attributes.FileMode)
 		return fuse.Status(syscall.EEXIST)
 	}
+
 	inode := wfs.inodeToPath.Lookup(entryFullPath, entry.Attributes.Crtime, false, len(entry.HardLinkId) > 0, entry.Attributes.Inode, true)
 	defer func() {
 		// The kernel gets no entry with an error, so it never forgets this lookup.
@@ -180,20 +238,28 @@ func (wfs *WFS) openExistingForCreate(ctx context.Context, in *fuse.CreateIn, en
 	if status != fuse.OK {
 		return status
 	}
+
 	if in.Flags&syscall.O_TRUNC != 0 && in.Flags&fuse.O_ANYWRITE != 0 {
-		if code := wfs.truncateEntry(ctx, entryFullPath, entry); code != fuse.OK {
+		var code fuse.Status
+		if wfs.option.SSES3CSIWrite {
+			code = wfs.resizeCSIEncryptedFile(ctx, fileHandle, 0)
+		} else {
+			code = wfs.truncateEntry(ctx, entryFullPath, entry)
+		}
+		if code != fuse.OK {
 			wfs.ReleaseHandle(openFh)
 			return code
 		}
+		wfs.outputHandleEntry(&out.EntryOut, inode, fileHandle)
 		entry = fileHandle.GetEntry().GetEntry()
+	} else {
+		wfs.outputPbEntry(&out.EntryOut, inode, entry)
 	}
-	// As Open, after the truncate, which drops an encryption with the content.
 	openFlags, sseStatus := wfs.encryptedOpenFlags(fileHandle, in.Flags)
 	if sseStatus != fuse.OK {
 		wfs.ReleaseHandle(openFh)
 		return sseStatus
 	}
-	wfs.outputPbEntry(&out.EntryOut, inode, entry)
 	out.Fh = uint64(openFh)
 	out.OpenFlags = openFlags
 	wfs.reportOpenPath(in.Flags, entryFullPath, entry)
@@ -207,6 +273,9 @@ func (wfs *WFS) openExistingForCreate(ctx context.Context, in *fuse.CreateIn, en
  * regular files that will be called instead.
  */
 func (wfs *WFS) Mknod(cancel <-chan struct{}, in *fuse.MknodIn, name string, out *fuse.EntryOut) (code fuse.Status) {
+	if wfs.option.SSES3CSIWrite {
+		return fuse.ENOTSUP
+	}
 
 	var s fuse.Status
 	if name, s = checkName(name); s != fuse.OK {

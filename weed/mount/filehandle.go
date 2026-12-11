@@ -43,6 +43,7 @@ type FileHandle struct {
 	dirtyMetadata         bool
 	dirtyContent          bool
 	dirtyPages            *PageWriter
+	sseStage              *sseCSIStage
 	reader                *filer.ChunkReadAt
 	contentType           string
 	asyncFlushPending     bool   // set in writebackCache mode to defer flush to Release
@@ -212,7 +213,7 @@ func (fh *FileHandle) SetEntry(entry *filer_pb.Entry) {
 func (fh *FileHandle) installAckedEntry(entry *filer_pb.Entry, versionTsNs int64, signature int32) {
 	fhActiveLock := fh.wfs.fhLockTable.AcquireLock("installAckedEntry", fh.fh, util.ExclusiveLock)
 	defer fh.wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
-	if versionTsNs == 0 || fh.dirtyMetadata || fh.isDeleted || entry == fh.GetEntry().GetEntry() {
+	if versionTsNs == 0 || fh.dirtyMetadata || fh.hasDirtySSEStage() || fh.isDeleted || entry == fh.GetEntry().GetEntry() {
 		return
 	}
 	// Refuse only what is provably older. Two known, differing filer
@@ -602,6 +603,9 @@ func (fh *FileHandle) ReleaseHandle() {
 		glog.V(1).Infof("DLM lock released for inode %d", fh.inode)
 	}
 
+	if fh.sseStage != nil {
+		fh.wfs.dropCSIStageLocked(fh, true)
+	}
 	if fh.entryChunkGroup != nil {
 		_ = fh.entryChunkGroup.Close()
 	}

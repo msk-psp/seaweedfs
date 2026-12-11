@@ -1,0 +1,475 @@
+package mount
+
+import (
+	"context"
+	"errors"
+	"io"
+	"syscall"
+	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/smithy-go"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
+	"github.com/seaweedfs/go-fuse/v2/fuse"
+	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/util"
+	"google.golang.org/protobuf/proto"
+)
+
+// The gateway publishes one conditional, single-part object.
+const maxCSIEncryptedFileBytes = s3_constants.S3MaxPartSize
+
+// sseCSIStage holds staged writes for one open SSE-S3 file handle
+// until Flush/Fsync/Release publishes them in a single conditional S3 upload.
+// Mutations are serialized under wfs.fhLockTable[fh.fh] (ExclusiveLock) and
+// fh.entryLock (Lock) so concurrent Readers holding fh.entryLock.RLock() can
+// safely serve read-your-own-writes.
+type sseCSIStage struct {
+	baseETag     string
+	baseInode    uint64
+	baseCrtime   int64
+	baseSize     uint64
+	data         sseStageFile
+	chargedQuota int64
+	dirty        bool
+}
+
+func (fh *FileHandle) hasDirtySSEStage() bool {
+	fh.entryLock.RLock()
+	dirty := fh.sseStage != nil && fh.sseStage.dirty
+	fh.entryLock.RUnlock()
+	return dirty
+}
+
+// dropCSIStageLocked clears fh.sseStage and closes its staging file.
+// When refundQuota is true (e.g. unlinked file, 4xx rejection, or abandoned
+// dirty data), any quota bytes charged for this stage are refunded as well.
+// Caller must hold wfs.fhLockTable[fh.fh] ExclusiveLock.
+func (wfs *WFS) dropCSIStageLocked(fh *FileHandle, refundQuota bool) {
+	fh.entryLock.Lock()
+	stage := fh.sseStage
+	fh.sseStage = nil
+	fh.entryLock.Unlock()
+	if stage == nil {
+		return
+	}
+	wfs.finishCSIStage(stage, !refundQuota)
+}
+
+func (wfs *WFS) finishCSIStage(stage *sseCSIStage, published bool) {
+	var growth int64
+	if published && uint64(stage.data.size) > stage.baseSize {
+		growth = int64(uint64(stage.data.size) - stage.baseSize)
+	}
+	wfs.settleSSEQuota(stage.chargedQuota, growth)
+	stage.data.close()
+}
+
+func sseCSIBaseETag(base *filer_pb.Entry, oldSize uint64) string {
+	etag := sseObjectETag(base)
+	if len(base.GetExtended()[s3_constants.ExtETagKey]) == 0 &&
+		len(base.GetAttributes().GetMd5()) == 0 &&
+		len(base.GetChunks()) == 0 &&
+		oldSize == uint64(len(base.Content)) {
+		if inline, ok := filer.ETagOfInlineContent(base); ok {
+			etag = `"` + inline + `"`
+		}
+	}
+	return etag
+}
+
+func (wfs *WFS) validateCSIEncryptedBase(path util.FullPath, fh *FileHandle, base *filer_pb.Entry) (uint64, int64, fuse.Status) {
+	inode, crtime, linked := fh.fileIdentity()
+	a := base.GetAttributes()
+	if a == nil || base.GetIsDirectory() || inode == 0 || a.GetInode() != inode || a.GetCrtime() != crtime ||
+		linked || len(base.GetHardLinkId()) != 0 || a.GetSymlinkTarget() != "" || base.GetRemoteEntry() != nil ||
+		(a.GetFileMode()&syscall.S_IFMT != 0 && a.GetFileMode()&syscall.S_IFMT != syscall.S_IFREG) {
+		return 0, 0, fuse.ENOTSUP
+	}
+	if sse := base.SSEType(); sse != filer_pb.SSEType_NONE && sse != filer_pb.SSEType_SSE_S3 {
+		return 0, 0, fuse.ENOTSUP
+	}
+	if worm, _ := wfs.wormEnforcedForEntry(path, base); worm {
+		return 0, 0, fuse.EPERM
+	}
+	return inode, crtime, fuse.OK
+}
+
+// initCSIStageLocked initializes fh.sseStage from the authoritative Filer entry
+// and, only when an existing non-empty file is partially modified or appended
+// to, fetches its plaintext once from the S3 gateway.
+// Caller must hold wfs.fhLockTable[fh.fh] ExclusiveLock.
+func (wfs *WFS) initCSIStageLocked(ctx context.Context, fh *FileHandle, offset, dataLen uint64, appendWrite bool, resize *uint64) (*sseCSIStage, fuse.Status) {
+	path := fh.FullPath()
+	base, _, err := wfs.lookupFilerEntry(ctx, path)
+	if err != nil {
+		return nil, csiEncryptedWriteError(err)
+	}
+	inode, crtime, status := wfs.validateCSIEncryptedBase(path, fh, base)
+	if status != fuse.OK {
+		return nil, status
+	}
+	reader := wfs.option.SSES3Reader
+	key, ok := reader.objectKey(string(path))
+	if !ok {
+		return nil, fuse.EACCES
+	}
+	oldSize := filer.FileSize(base)
+	effectiveOffset := offset
+	if resize == nil && appendWrite {
+		effectiveOffset = oldSize
+	}
+	if resize == nil && (effectiveOffset > maxCSIEncryptedFileBytes || dataLen > maxCSIEncryptedFileBytes-effectiveOffset) {
+		return nil, fuse.Status(syscall.EFBIG)
+	}
+	targetSize := oldSize
+	if resize != nil {
+		targetSize = *resize
+	} else if end := effectiveOffset + dataLen; end > targetSize {
+		targetSize = end
+	}
+	if targetSize > maxCSIEncryptedFileBytes {
+		return nil, fuse.Status(syscall.EFBIG)
+	}
+
+	etag := sseCSIBaseETag(base, oldSize)
+	keep := oldSize
+	if resize != nil && *resize < keep {
+		keep = *resize
+	}
+	stage := &sseCSIStage{
+		baseETag: etag, baseInode: inode, baseCrtime: crtime, baseSize: oldSize,
+		data: sseStageFile{dir: wfs.option.getUniqueCacheDirForWrite()},
+	}
+	if keep > 0 && !(resize == nil && effectiveOffset == 0 && dataLen >= keep) {
+		readCtx, cancel := sseTransferContext(ctx, keep)
+		defer cancel()
+		obj, err := reader.getObject(readCtx, &s3.GetObjectInput{
+			Bucket: aws.String(reader.bucket), Key: aws.String(key), IfMatch: aws.String(etag),
+		})
+		if err != nil {
+			return nil, csiEncryptedWriteError(err)
+		}
+		defer obj.Body.Close()
+		if aws.ToInt64(obj.ContentLength) != int64(oldSize) || aws.ToString(obj.ETag) != etag {
+			return nil, fuse.EIO
+		}
+		_, err = io.CopyN(io.NewOffsetWriter(&stage.data, 0), obj.Body, int64(keep))
+		if err != nil {
+			stage.data.close()
+			return nil, csiEncryptedWriteError(err)
+		}
+	}
+	return stage, fuse.OK
+}
+
+// stageCSIEncryptedWrite buffers one FUSE Write in fh.sseStage without hitting
+// the S3 gateway on every write call, keeping multi-write sequences O(N).
+func (wfs *WFS) stageCSIEncryptedWrite(ctx context.Context, fh *FileHandle, offset uint64, data []byte, appendWrite bool) fuse.Status {
+	if len(data) == 0 {
+		return fuse.OK
+	}
+	if !appendWrite && (offset > maxCSIEncryptedFileBytes || uint64(len(data)) > maxCSIEncryptedFileBytes-offset) {
+		return fuse.Status(syscall.EFBIG)
+	}
+	if wfs.shuttingDown.Load() {
+		return fuse.EIO
+	}
+	fhActiveLock := wfs.fhLockTable.AcquireLock("sseS3CSIWrite", fh.fh, util.ExclusiveLock)
+	defer wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
+	if wfs.shuttingDown.Load() {
+		return fuse.EIO
+	}
+	if fh.isDeleted || fh.dirtyMetadata {
+		return fuse.Status(syscall.ESTALE)
+	}
+
+	stage := fh.sseStage
+	createdStage := false
+	if stage == nil {
+		var status fuse.Status
+		stage, status = wfs.initCSIStageLocked(ctx, fh, offset, uint64(len(data)), appendWrite, nil)
+		if status != fuse.OK {
+			return status
+		}
+		createdStage = true
+	}
+	if appendWrite {
+		offset = uint64(stage.data.size)
+	}
+	if offset > maxCSIEncryptedFileBytes || uint64(len(data)) > maxCSIEncryptedFileBytes-offset {
+		if createdStage {
+			stage.data.close()
+		}
+		return fuse.Status(syscall.EFBIG)
+	}
+	newEnd := offset + uint64(len(data))
+	newSize := uint64(stage.data.size)
+	if newEnd > newSize {
+		newSize = newEnd
+	}
+
+	var quotaDelta int64
+	peakCharged := stage.baseSize + uint64(stage.chargedQuota)
+	if newSize > peakCharged {
+		growth := newSize - peakCharged
+		if !wfs.reserveSSEQuota(int64(growth)) {
+			if createdStage {
+				stage.data.close()
+			}
+			return fuse.Status(syscall.ENOSPC)
+		}
+		stage.chargedQuota += int64(growth)
+		quotaDelta = int64(growth)
+	}
+
+	fh.entryLock.Lock()
+	if _, err := stage.data.WriteAt(data, int64(offset)); err != nil {
+		fh.entryLock.Unlock()
+		wfs.settleSSEQuota(quotaDelta, 0)
+		stage.chargedQuota -= quotaDelta
+		if createdStage {
+			stage.data.close()
+		}
+		return csiEncryptedWriteError(err)
+	}
+	stage.dirty = true
+	if createdStage {
+		fh.sseStage = stage
+	}
+
+	now := time.Now()
+	fh.entry.Lock()
+	if fh.entry.Entry != nil && fh.entry.Entry.Attributes != nil {
+		fh.entry.Entry.Attributes.FileSize = uint64(stage.data.size)
+		fh.entry.Entry.Attributes.Mtime = now.Unix()
+		fh.entry.Entry.Attributes.MtimeNs = int32(now.Nanosecond())
+		fh.entry.Entry.Attributes.Ctime = now.Unix()
+		fh.entry.Entry.Attributes.CtimeNs = int32(now.Nanosecond())
+	}
+	fh.entry.Unlock()
+	fh.entryLock.Unlock()
+
+	wfs.invalidateOpenMtimeCache(fh.inode)
+	return fuse.OK
+}
+
+// Keep stalled requests bounded but allow a slow full-file transfer plus the
+// checksum pass over the staging file. A caller's cancellation still wins.
+func sseTransferContext(ctx context.Context, size uint64) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(ctx, 2*time.Minute+time.Duration(size>>20)*time.Second)
+}
+
+// commitCSIStageLocked publishes fh.sseStage in one conditional S3 upload and
+// updates both the handle and metaCache with the Filer-acknowledged entry.
+// Caller must hold lockFlushTarget(fh) (publication lock + fhLockTable ExclusiveLock).
+func (wfs *WFS) commitCSIStageLocked(ctx context.Context, fh *FileHandle, path util.FullPath, dirPath string, stage *sseCSIStage) fuse.Status {
+	reader := wfs.option.SSES3Reader
+	if _, ok := reader.objectKey(string(path)); !ok {
+		return fuse.EACCES
+	}
+	size := stage.data.size
+	ctx, cancel := sseTransferContext(ctx, uint64(size))
+	defer cancel()
+	newETag, err := reader.putFileWithPlacement(ctx, wfs.option.FilerMountRootPath, string(path), stage.baseETag, wfs.option.Collection, stage.baseInode, io.NewSectionReader(&stage.data, 0, size), size)
+	if err != nil {
+		if isClientRejectedS3Error(err) {
+			wfs.dropCSIStageLocked(fh, true)
+		}
+		return csiEncryptedWriteError(err)
+	}
+	ack, version, err := wfs.lookupFilerEntry(ctx, path)
+	if err != nil || ack.GetAttributes().GetInode() != stage.baseInode || sseObjectETag(ack) != newETag {
+		wfs.dropCSIStageLocked(fh, false)
+		return fuse.EIO
+	}
+	fh.entryLock.Lock()
+	fh.SetEntry(ack)
+	fh.setAuthoritativeBase(proto.Clone(ack).(*filer_pb.Entry))
+	fh.advanceEntryVersion(version.tsNs, version.signature)
+	fh.sseStage = nil
+	fh.entryLock.Unlock()
+	wfs.finishCSIStage(stage, true)
+
+	if wfs.metaCache != nil {
+		cachedAck := proto.Clone(ack).(*filer_pb.Entry)
+		wfs.mapPbIdFromLocalToFiler(cachedAck)
+		if event := metadataUpdateEvent(dirPath, cachedAck); event != nil {
+			event.TsNs = version.tsNs
+			if applyErr := wfs.applyLocalMetadataEvent(context.Background(), event); applyErr != nil {
+				glog.Warningf("sseS3CSIWrite %s: best-effort metadata apply failed: %v", path, applyErr)
+				wfs.inodeToPath.InvalidateChildrenCache(util.FullPath(dirPath))
+			}
+		}
+	}
+	wfs.invalidateOpenMtimeCache(fh.inode)
+	return fuse.OK
+}
+
+// flushCSIEncryptedFile commits any buffered SSE-S3 writes on fh in one S3
+// gateway request. Clean handles return immediately without taking any locks
+// beyond a quick RLock check.
+func (wfs *WFS) flushCSIEncryptedFile(ctx context.Context, fh *FileHandle) fuse.Status {
+	if fh == nil || !fh.hasDirtySSEStage() {
+		return fuse.OK
+	}
+	dir, name := fh.FullPath().DirAndName()
+	path, dirPath, _, unlock, err := wfs.lockFlushTarget(fh, "sseS3CSIFlush", dir, name)
+	if err != nil {
+		return fuse.EIO
+	}
+	defer unlock()
+
+	stage := fh.sseStage
+	if stage == nil || !stage.dirty {
+		return fuse.OK
+	}
+	if fh.isDeleted {
+		wfs.dropCSIStageLocked(fh, true)
+		return fuse.OK
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return wfs.commitCSIStageLocked(ctx, fh, path, dirPath, stage)
+}
+
+// flushOpenCSIHandle flushes any dirty staged SSE-S3 writes on inode before
+// non-size metadata mutations (chmod, chown, utimens, setxattr, removexattr)
+// snapshot the entry.
+func (wfs *WFS) flushOpenCSIHandle(ctx context.Context, inode uint64) fuse.Status {
+	if !wfs.option.SSES3CSIWrite {
+		return fuse.OK
+	}
+	if fh, found := wfs.fhMap.FindFileHandle(inode); found && fh.hasDirtySSEStage() {
+		return wfs.flushCSIEncryptedFile(ctx, fh)
+	}
+	return fuse.OK
+}
+
+// resizeCSIEncryptedFile resizes fh (incorporating any staged writes) and
+// publishes the new encrypted file synchronously to the S3 gateway.
+func (wfs *WFS) resizeCSIEncryptedFile(ctx context.Context, fh *FileHandle, size uint64) fuse.Status {
+	if size > maxCSIEncryptedFileBytes {
+		return fuse.Status(syscall.EFBIG)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	dir, name := fh.FullPath().DirAndName()
+	path, dirPath, _, unlock, err := wfs.lockFlushTarget(fh, "sseS3CSIResize", dir, name)
+	if err != nil {
+		return fuse.EIO
+	}
+	defer unlock()
+	if fh.isDeleted || fh.dirtyMetadata || wfs.shuttingDown.Load() {
+		return fuse.Status(syscall.ESTALE)
+	}
+
+	stage := fh.sseStage
+	createdStage := false
+	if stage == nil {
+		var status fuse.Status
+		stage, status = wfs.initCSIStageLocked(ctx, fh, 0, 0, false, &size)
+		if status != fuse.OK {
+			return status
+		}
+		createdStage = true
+	}
+
+	var quotaDelta int64
+	peakCharged := stage.baseSize + uint64(stage.chargedQuota)
+	if size > peakCharged {
+		growth := size - peakCharged
+		if !wfs.reserveSSEQuota(int64(growth)) {
+			if createdStage {
+				stage.data.close()
+			}
+			return fuse.Status(syscall.ENOSPC)
+		}
+		stage.chargedQuota += int64(growth)
+		quotaDelta = int64(growth)
+	}
+
+	fh.entryLock.Lock()
+	if err := stage.data.truncate(int64(size)); err != nil {
+		fh.entryLock.Unlock()
+		wfs.settleSSEQuota(quotaDelta, 0)
+		stage.chargedQuota -= quotaDelta
+		if createdStage {
+			stage.data.close()
+		}
+		return csiEncryptedWriteError(err)
+	}
+	stage.dirty = true
+	if createdStage {
+		fh.sseStage = stage
+	}
+	fh.entryLock.Unlock()
+
+	return wfs.commitCSIStageLocked(ctx, fh, path, dirPath, stage)
+}
+
+func isClientRejectedS3Error(err error) bool {
+	var respErr *smithyhttp.ResponseError
+	if errors.As(err, &respErr) {
+		code := respErr.HTTPStatusCode()
+		return code >= 400 && code < 500
+	}
+	return false
+}
+
+func csiEncryptedWriteError(err error) fuse.Status {
+	if err == nil {
+		return fuse.OK
+	}
+	if errors.Is(err, syscall.ENOSPC) {
+		return fuse.Status(syscall.ENOSPC)
+	}
+	if errors.Is(err, context.Canceled) {
+		return fuse.EINTR
+	}
+	var apiErr smithy.APIError
+	if errors.As(err, &apiErr) {
+		switch apiErr.ErrorCode() {
+		case "AccessDenied":
+			return fuse.EACCES
+		case "PreconditionFailed", "NoSuchKey":
+			return fuse.Status(syscall.ESTALE)
+		}
+	}
+	if errors.Is(err, filer_pb.ErrNotFound) {
+		return fuse.Status(syscall.ESTALE)
+	}
+	return fuse.EIO
+}
+
+func (wfs *WFS) setHandleAttr(attr *fuse.Attr, inode uint64, fh *FileHandle) {
+	fhActiveLock := wfs.fhLockTable.AcquireLock("setHandleAttr", fh.fh, util.SharedLock)
+	fh.entry.RLock()
+	wfs.setAttrByPbEntry(attr, inode, fh.entry.Entry, true)
+	fh.entry.RUnlock()
+	wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
+}
+
+func (wfs *WFS) outputHandleEntry(out *fuse.EntryOut, inode uint64, fh *FileHandle) {
+	fhActiveLock := wfs.fhLockTable.AcquireLock("outputHandleEntry", fh.fh, util.SharedLock)
+	fh.entry.RLock()
+	wfs.outputPbEntry(out, inode, fh.entry.Entry)
+	fh.entry.RUnlock()
+	wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
+}
+
+func (wfs *WFS) handleModeMatches(fh *FileHandle, mode uint32) bool {
+	fhActiveLock := wfs.fhLockTable.AcquireLock("handleModeMatches", fh.fh, util.SharedLock)
+	fh.entry.RLock()
+	entryMode := fh.entry.Entry.GetAttributes().GetFileMode()
+	fh.entry.RUnlock()
+	wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
+	return entryMode&0o7777 == mode&0o7777
+}

@@ -94,6 +94,7 @@ type Option struct {
 
 	VolumeServerAccess   string // how to access volume servers
 	SSES3Reader          *SSES3Reader
+	SSES3CSIWrite        bool
 	Cipher               bool // whether encrypt data on volume server
 	UidGidMapper         *meta_cache.UidGidMapper
 	IncludeSystemEntries bool
@@ -205,6 +206,8 @@ type WFS struct {
 	fhMap                 *FileHandleToInode
 	dhMap                 *DirectoryHandleToInode
 	fuseServer            *fuse.Server
+	quotaMu               sync.Mutex
+	ssePendingQuota       int64 // unpublished growth survives periodic Filer quota refreshes
 	IsOverQuota           bool
 	accessReporter        *accessReporter // nil unless -accessReport
 	// Handle lock nesting order is defined at FileHandle.entryLock.
@@ -1537,6 +1540,9 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 	// A dirty handle replays its own changes onto the peer's entry, keeping
 	// its pages. An unmergeable change or a replaced file keeps the writes;
 	// the flush reports the conflict.
+	if fh.sseStage != nil && fh.sseStage.dirty {
+		return
+	}
 	if fh.dirtyMetadata && base != nil {
 		if sameContentFile(candidate, base) && fh.mergePeerContent(candidate, base) {
 			fh.adoptPeerBase(proto.Clone(candidate).(*filer_pb.Entry))
