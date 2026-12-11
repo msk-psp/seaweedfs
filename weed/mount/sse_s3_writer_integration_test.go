@@ -8,15 +8,23 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"path"
 	"path/filepath"
 	"strconv"
+	"sync"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/seaweedfs/go-fuse/v2/fuse"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
 // Run against a disposable SSE-S3 bucket. The supplied identity needs
@@ -225,5 +233,153 @@ func TestGatewayMountedCollectionWrite(t *testing.T) {
 	body, err := io.ReadAll(got.Body)
 	if err != nil || !bytes.Equal(body, data) || got.ServerSideEncryption != types.ServerSideEncryptionAes256 {
 		t.Fatalf("collection-bound write returned wrong data or encryption: %d bytes, expected %d, %v %v", len(body), len(data), got.ServerSideEncryption, err)
+	}
+}
+
+// Hold only the first creator's gateway response. The second client unlinks and
+// publishes a new file at the same name through the real mounted filesystem.
+// Both creates, the conditional cleanup, and the peer's bytes use the live filer.
+func TestMountedSSES3FailedCreatePreservesPeer(t *testing.T) {
+	mountDir, filerAddr := os.Getenv("WEED_TEST_MOUNT_DIR"), os.Getenv("WEED_TEST_FILER")
+	bucket, prefix := os.Getenv("WEED_TEST_S3_BUCKET"), os.Getenv("WEED_TEST_S3_PREFIX")
+	if mountDir == "" || filerAddr == "" || bucket == "" || prefix == "" {
+		t.Skip("requires a disposable writable mount and its filer address, bucket and prefix")
+	}
+	dir, err := os.MkdirTemp(mountDir, "fuse-race-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.RemoveAll(dir); err != nil {
+			t.Error(err)
+		}
+	})
+	root := path.Join("/buckets", bucket, prefix, filepath.Base(dir))
+	started, resume := make(chan struct{}), make(chan struct{})
+	notifyStarted := sync.OnceFunc(func() { close(started) })
+	unblock := sync.OnceFunc(func() { close(resume) })
+	gate := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "expected mount publication", http.StatusBadRequest)
+			return
+		}
+		notifyStarted()
+		select {
+		case <-resume:
+		case <-r.Context().Done():
+			return
+		}
+		w.Header().Set("Content-Type", "application/xml")
+		w.WriteHeader(http.StatusForbidden)
+		io.WriteString(w, "<Error><Code>AccessDenied</Code></Error>")
+	}))
+	t.Cleanup(gate.Close)
+	t.Cleanup(unblock)
+	reader, err := NewSSES3ReaderForMount(t.Context(), "/buckets", root, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reader.RequirePrivatePrefixHTTPS(); err != nil {
+		t.Fatal(err)
+	}
+	reader.endpoints = func(context.Context) ([]string, error) { return []string{gate.URL}, nil }
+	reader.cfg.HTTPClient = gate.Client()
+	wfs, _ := newCreateTestWFS(t)
+	wfs.option.FilerAddresses = []pb.ServerAddress{pb.ServerAddress(filerAddr)}
+	wfs.option.FilerMountRootPath = root
+	wfs.option.Collection = "test-placeholder"
+	wfs.option.SSES3CSIWrite, wfs.option.EagerFilerCreate, wfs.option.DefaultPermissions = true, true, true
+	wfs.option.SSES3Reader = reader
+	wfs.inodeToPath = NewInodeToPath(util.FullPath(root), 0)
+	wfs.inodeToPath.MarkChildrenCached(util.FullPath(root))
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	done := make(chan fuse.Status, 1)
+	go func() {
+		var out fuse.CreateOut
+		done <- wfs.Create(ctx.Done(), createIn(syscall.O_CREAT|syscall.O_EXCL|syscall.O_RDWR), "peer", &out)
+	}()
+	select {
+	case <-started:
+	case result := <-done:
+		t.Fatalf("create returned before gateway publication: %v", result)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	name := filepath.Join(dir, "peer")
+	for {
+		err = os.Remove(name)
+		if !os.IsNotExist(err) {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := make([]byte, 65539)
+	rand.Read(want)
+	f, err := os.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, writeErr := f.Write(want)
+	closeErr := f.Close()
+	if writeErr != nil || closeErr != nil {
+		t.Fatalf("peer publication: write %v, close %v", writeErr, closeErr)
+	}
+	unblock()
+	select {
+	case result := <-done:
+		if result != fuse.EACCES {
+			t.Fatalf("failed create = %v, want EACCES", result)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	got, err := os.ReadFile(name)
+	if err != nil || sha256.Sum256(got) != sha256.Sum256(want) {
+		t.Fatalf("peer file did not survive conditional cleanup: %v", err)
+	}
+}
+
+// Measure one sequential write and its durable publication on a real mount.
+// The fixed input buffer and unlink are outside the timed interval.
+func BenchmarkMountedSSES3SequentialWrite(b *testing.B) {
+	dir := os.Getenv("WEED_TEST_MOUNT_DIR")
+	if dir == "" {
+		b.Skip("set WEED_TEST_MOUNT_DIR to a disposable writable SSE-S3 mount")
+	}
+	block := make([]byte, 1<<20)
+	rand.Read(block)
+	for _, mib := range []int{8, 16, 32, 64, 128} {
+		b.Run(strconv.Itoa(mib)+"MiB", func(b *testing.B) {
+			b.SetBytes(int64(mib) << 20)
+			for range b.N {
+				f, err := os.CreateTemp(dir, "fuse-bench-")
+				if err != nil {
+					b.Fatal(err)
+				}
+				for range mib {
+					if _, err = f.Write(block); err != nil {
+						break
+					}
+				}
+				if err == nil {
+					err = f.Sync()
+				}
+				closeErr := f.Close()
+				b.StopTimer()
+				removeErr := os.Remove(f.Name())
+				if err != nil || closeErr != nil || removeErr != nil {
+					b.Fatalf("write/sync %v, close %v, cleanup %v", err, closeErr, removeErr)
+				}
+				b.StartTimer()
+			}
+		})
 	}
 }

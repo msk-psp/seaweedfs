@@ -42,3 +42,18 @@ and deletes it in one Filer transaction. A changed entry survives. If the Filer
 cannot confirm the revision or authorize the transaction, the placeholder may
 remain. NFS export and writeback cache are unsupported. CSI validation uses a
 test mount wrapper to supply flags and credentials.
+
+For a new file written sequentially and synced once, staging, checksumming and
+the gateway upload each process the file a constant number of times. Each
+additional fsync of dirty data publishes another full object. Calling fsync
+after every small append to a growing file can transfer quadratic total bytes.
+
+The integration tests accept a disposable mount in `WEED_TEST_MOUNT_DIR`, its
+Filer in `WEED_TEST_FILER`, the matching `WEED_TEST_S3_BUCKET` and
+`WEED_TEST_S3_PREFIX`, and an HTTPS `WEED_TEST_S3_ENDPOINT`. Run them as a
+mount user with prefix-scoped credentials and the gateway CA:
+
+```sh
+go test -tags integration ./weed/mount -run '^TestMountedSSES3' -count=1
+go test -tags integration ./weed/mount -run '^$' -bench '^BenchmarkMountedSSES3SequentialWrite$' -benchtime=1x -count=5
+```
