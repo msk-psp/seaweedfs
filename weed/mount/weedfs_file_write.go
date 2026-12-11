@@ -1,7 +1,6 @@
 package mount
 
 import (
-	"context"
 	"net/http"
 	"syscall"
 	"time"
@@ -53,8 +52,6 @@ func (wfs *WFS) Write(cancel <-chan struct{}, in *fuse.WriteIn, data []byte) (wr
 		}
 		ctx, close := ctxFromCancel(cancel)
 		defer close()
-		ctx, timeout := context.WithTimeout(ctx, 2*time.Minute)
-		defer timeout()
 		if code := wfs.stageCSIEncryptedWrite(ctx, fh, in.Offset, data, wfs.isAppendWrite(in)); code != fuse.OK {
 			return 0, code
 		}

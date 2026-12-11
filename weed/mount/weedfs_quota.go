@@ -62,6 +62,12 @@ func (wfs *WFS) IsOverQuotaWithUncommitted() bool {
 // isOverQuotaAfter reports whether charging growth more bytes on top of the
 // uncommitted writes would exceed the quota.
 func (wfs *WFS) isOverQuotaAfter(growth uint64) bool {
+	wfs.quotaMu.Lock()
+	defer wfs.quotaMu.Unlock()
+	return wfs.isOverQuotaAfterLocked(growth)
+}
+
+func (wfs *WFS) isOverQuotaAfterLocked(growth uint64) bool {
 	if wfs.option.Quota <= 0 {
 		return false
 	}
@@ -70,8 +76,33 @@ func (wfs *WFS) isOverQuotaAfter(growth uint64) bool {
 	}
 	uncommitted := atomic.LoadInt64(&uncommittedBytes)
 	_, usedSize := wfs.diskSizes()
-	headroom := wfs.option.Quota - int64(usedSize) - uncommitted
+	headroom := wfs.option.Quota - int64(usedSize) - uncommitted - wfs.ssePendingQuota
 	return headroom < 0 || growth > uint64(headroom)
+}
+
+// Reserve before staging, across every open SSE handle on this mount. The
+// periodic Filer statistics cannot include bytes that have not been published.
+func (wfs *WFS) reserveSSEQuota(growth int64) bool {
+	if wfs.option.Quota <= 0 {
+		return true
+	}
+	wfs.quotaMu.Lock()
+	defer wfs.quotaMu.Unlock()
+	if wfs.isOverQuotaAfterLocked(uint64(growth)) {
+		return false
+	}
+	wfs.ssePendingQuota += growth
+	return true
+}
+
+func (wfs *WFS) settleSSEQuota(reserved, published int64) {
+	if wfs.option.Quota <= 0 || reserved == 0 {
+		return
+	}
+	wfs.quotaMu.Lock()
+	defer wfs.quotaMu.Unlock()
+	wfs.ssePendingQuota -= reserved
+	wfs.AddUncommittedBytes(published)
 }
 
 func (wfs *WFS) loopCheckQuota() {
@@ -145,12 +176,14 @@ func (wfs *WFS) checkQuotaOnce() {
 
 		_, usedSize := wfs.diskSizes()
 		isOverQuota := int64(usedSize) > wfs.option.Quota
+		wfs.quotaMu.Lock()
 		if isOverQuota && !wfs.IsOverQuota {
 			glog.Warningf("Quota Exceeded! quota:%d used:%d", wfs.option.Quota, usedSize)
 		} else if !isOverQuota && wfs.IsOverQuota {
 			glog.Warningf("Within quota limit! quota:%d used:%d", wfs.option.Quota, usedSize)
 		}
 		wfs.IsOverQuota = isOverQuota
+		wfs.quotaMu.Unlock()
 
 		return nil
 	})

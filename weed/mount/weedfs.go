@@ -178,8 +178,7 @@ type Option struct {
 }
 
 type WFS struct {
-	sseCSIStagedBytes atomic.Int64
-	readAuth          *ReadAuth
+	readAuth *ReadAuth
 	// chunkProofs keeps the assignment proofs of uploaded chunks until their
 	// entries are stored; nil without a filer token, which gets none.
 	chunkProofs *chunkProofs
@@ -207,6 +206,8 @@ type WFS struct {
 	fhMap                 *FileHandleToInode
 	dhMap                 *DirectoryHandleToInode
 	fuseServer            *fuse.Server
+	quotaMu               sync.Mutex
+	ssePendingQuota       int64 // unpublished growth survives periodic Filer quota refreshes
 	IsOverQuota           bool
 	accessReporter        *accessReporter // nil unless -accessReport
 	// Handle lock nesting order is defined at FileHandle.entryLock.

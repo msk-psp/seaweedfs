@@ -30,10 +30,11 @@ import (
 
 type csiSSETestFiler struct {
 	filer_pb.UnimplementedSeaweedFilerServer
-	mu      sync.Mutex
-	entries map[util.FullPath]*filer_pb.Entry
-	deletes int
-	logTs   int64
+	mu             sync.Mutex
+	entries        map[util.FullPath]*filer_pb.Entry
+	beforeRollback func(*filer_pb.Entry)
+	deletes        int
+	logTs          int64
 }
 
 func newCSISSETestFiler() *csiSSETestFiler {
@@ -63,6 +64,7 @@ func (f *csiSSETestFiler) CreateEntry(_ context.Context, r *filer_pb.CreateEntry
 		}
 	}
 	ts := f.nextTsLocked()
+	r.Entry.CommitTsNs = ts
 	f.entries[p] = proto.Clone(r.Entry).(*filer_pb.Entry)
 	return &filer_pb.CreateEntryResponse{
 		LogTsNs: ts,
@@ -126,6 +128,29 @@ func (f *csiSSETestFiler) DeleteEntry(_ context.Context, r *filer_pb.DeleteEntry
 			},
 		},
 	}, nil
+}
+
+func (f *csiSSETestFiler) ObjectTransaction(_ context.Context, r *filer_pb.ObjectTransactionRequest) (*filer_pb.ObjectTransactionResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(r.Mutations) != 1 || len(r.GetCondition().GetClauses()) != 1 {
+		return nil, status.Error(codes.InvalidArgument, "expected a guarded delete")
+	}
+	m, c := r.Mutations[0], r.Condition.Clauses[0]
+	p := util.NewFullPath(m.Directory, m.Name)
+	if m.Type != filer_pb.ObjectMutation_DELETE || r.LockKey != string(p) ||
+		r.RouteKey != s3_constants.ObjectWriteRouteKeyPrefix+string(p) || c.Kind != filer_pb.WriteCondition_IF_ENTRY_EQUAL {
+		return nil, status.Error(codes.InvalidArgument, "incorrect delete guard or lock")
+	}
+	if f.beforeRollback != nil {
+		f.beforeRollback(f.entries[p])
+	}
+	if !proto.Equal(f.entries[p], c.ExpectedEntry) {
+		return &filer_pb.ObjectTransactionResponse{ErrorCode: filer_pb.FilerError_PRECONDITION_FAILED}, nil
+	}
+	delete(f.entries, p)
+	f.deletes++
+	return &filer_pb.ObjectTransactionResponse{LogTsNs: f.nextTsLocked()}, nil
 }
 
 func (f *csiSSETestFiler) stored(p util.FullPath) *filer_pb.Entry {
@@ -428,6 +453,18 @@ func TestCSISSES3CreateRollbackOnGatewayFailure(t *testing.T) {
 	wfs.Release(nil, &fuse.ReleaseIn{InHeader: fuse.InHeader{NodeId: createOut.NodeId}, Fh: createOut.Fh})
 }
 
+func TestCSISSES3FailedCreatePreservesReplacement(t *testing.T) {
+	wfs, filer, gateway := newCSISSES3TestMount(t)
+	gateway.failPUT = http.StatusForbidden
+	// A second create at the same name can have identical Unix metadata.
+	filer.beforeRollback = func(current *filer_pb.Entry) { current.CommitTsNs++ }
+	var out fuse.CreateOut
+	code := wfs.Create(nil, createIn(syscall.O_CREAT|syscall.O_EXCL|syscall.O_WRONLY), "peer", &out)
+	if code != fuse.EACCES || filer.stored("/buckets/b/pvc1/peer") == nil || filer.deletes != 0 {
+		t.Fatalf("failed Create = %v, deletes = %d; replacement must survive", code, filer.deletes)
+	}
+}
+
 func TestCSISSES3WriteHonorsOAppend(t *testing.T) {
 	wfs, _, gw := newCSISSES3TestMount(t)
 
@@ -570,6 +607,53 @@ func TestCSISSES3SetAttrTruncateModeMtimeAndCancel(t *testing.T) {
 	}
 }
 
+func TestCSISSES3SingleUploadLimit(t *testing.T) {
+	wfs, _, _ := newCSISSES3TestMount(t)
+	var out fuse.CreateOut
+	if code := wfs.Create(nil, createIn(syscall.O_CREAT|syscall.O_WRONLY), "large", &out); code != fuse.OK {
+		t.Fatal(code)
+	}
+	fh := wfs.GetHandle(FileHandleId(out.Fh))
+	defer wfs.ReleaseHandle(FileHandleId(out.Fh))
+	if code := wfs.stageCSIEncryptedWrite(t.Context(), fh, maxCSIEncryptedFileBytes, []byte{0}, false); code != fuse.Status(syscall.EFBIG) {
+		t.Fatalf("write past single-upload limit: %v", code)
+	}
+	if code := wfs.resizeCSIEncryptedFile(t.Context(), fh, maxCSIEncryptedFileBytes+1); code != fuse.Status(syscall.EFBIG) {
+		t.Fatalf("truncate past single-upload limit: %v", code)
+	}
+	if fh.hasDirtySSEStage() {
+		t.Fatal("rejected writes left a dirty stage")
+	}
+}
+
+func TestCSISSES3DirtyQuotaSurvivesRefresh(t *testing.T) {
+	wfs, _, _ := newCSISSES3TestMount(t)
+	wfs.option.Quota = 1024
+	wfs.ResetUncommittedBytes()
+	t.Cleanup(wfs.ResetUncommittedBytes)
+	start := make(chan struct{})
+	results := make(chan bool, 2)
+	for i := 0; i < 2; i++ {
+		go func() {
+			<-start
+			results <- wfs.reserveSSEQuota(600)
+		}()
+	}
+	close(start)
+	if a, b := <-results, <-results; a == b {
+		t.Fatal("exactly one reservation should fit")
+	}
+	wfs.ResetUncommittedBytes()
+	if wfs.reserveSSEQuota(425) {
+		t.Fatal("Filer statistics refresh released dirty bytes")
+	}
+	wfs.settleSSEQuota(600, 100)
+	if !wfs.reserveSSEQuota(924) || wfs.reserveSSEQuota(1) {
+		t.Fatal("published and still-dirty growth must both count")
+	}
+	wfs.settleSSEQuota(924, 0)
+}
+
 func TestCSISSES3Write4xxDoesNotChargeQuota(t *testing.T) {
 	wfs, _, gw := newCSISSES3TestMount(t)
 	wfs.option.Quota = 1024
@@ -599,8 +683,8 @@ func TestCSISSES3Write4xxDoesNotChargeQuota(t *testing.T) {
 	if got := wfs.GetUncommittedBytes(); got != 0 {
 		t.Fatalf("uncommittedBytes after 403 Flush = %d, want 0", got)
 	}
-	if got := wfs.sseCSIStagedBytes.Load(); got != 0 {
-		t.Fatalf("sseCSIStagedBytes after 403 Flush = %d, want 0", got)
+	if fh, ok := wfs.fhMap.FindFileHandle(createOut.NodeId); !ok || fh.sseStage != nil {
+		t.Fatal("rejected stage was retained")
 	}
 	wfs.Release(nil, &fuse.ReleaseIn{InHeader: fuse.InHeader{NodeId: createOut.NodeId}, Fh: createOut.Fh})
 }
@@ -890,9 +974,7 @@ func TestCSISSES3MultiWriteIsLinearON(t *testing.T) {
 	if gets, posts := gw.getCalls.Load(), gw.postCalls.Load(); gets != 0 || posts != 1 {
 		t.Fatalf("after Flush of 512 writes: gets=%d posts=%d, want 0/1", gets, posts)
 	}
-	if staged := wfs.sseCSIStagedBytes.Load(); staged != 0 {
-		t.Fatalf("sseCSIStagedBytes after Release = %d, want 0", staged)
-	}
+
 	raw, ok := gw.decrypted("/b/pvc1/linear.bin")
 	if !ok || !bytes.Equal(raw, payload) {
 		t.Fatalf("decrypted gateway content mismatch: ok=%v len=%d want=%d", ok, len(raw), len(payload))

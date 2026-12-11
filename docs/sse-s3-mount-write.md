@@ -19,7 +19,8 @@ bucket's default collection: the server checks the assigned collection before
 uploading data (including for 0-byte creates/truncates) rather than honoring a
 client-supplied placement override, and rejects the bucket's default
 collection. If configured, the mount's existing `-collectionQuotaMB` is checked
-before file growth. It is not a distributed S3 hard limit.
+before file growth. Concurrent dirty handles share this mount-local reservation
+until publication. Direct S3 writes and other mounts have independent accounting.
 
 Security boundary: encrypted reads and regular-file content writes go through
 the S3 gateway under the mount's AWS credentials, whereas metadata-only
@@ -27,10 +28,17 @@ operations (`unlink`, `rename`, `mkdir`, `rmdir`, `chmod`, `chown`, `setxattr`)
 are still sent directly to the Filer gRPC service. Only SSE-S3 and unencrypted
 regular files are supported; existing SSE-KMS and SSE-C objects are refused.
 
-This prototype buffers regular-file writes per open handle up to 16 MiB
-(128 MiB mount-wide staged cap) and publishes the encrypted object once on
-`Flush`/`Fsync`/`Release` (or synchronously on `truncate`/`O_TRUNC`), keeping
-multi-write sequences O(N) instead of rewriting on every FUSE `Write`. NFS
-export and writeback cache are not supported. CSI validation uses a test mount
-wrapper to supply flags and credentials; this change does not add a CSI
-StorageClass parameter.
+Dirty data is staged in an unlinked temporary file in the mount's write cache.
+The file contains authenticated encrypted pages with a per-handle key held in
+memory. Sparse holes require no pages. Each modified 64 KiB page may occupy two ciphertext slots during
+overwrite. Reserve cache space accordingly. A single conditional gateway upload publishes the whole
+file on flush, fsync or close. Truncation publishes synchronously. The single
+upload limit is 5 GiB. Partial edits to a published file can require reading and
+uploading the entire object. A local staging disk or collection that runs out of
+space reports ENOSPC.
+
+If initial publication fails, cleanup compares the original placeholder revision
+and deletes it in one Filer transaction. A changed entry survives. If the Filer
+cannot confirm the revision or authorize the transaction, the placeholder may
+remain. NFS export and writeback cache are unsupported. CSI validation uses a
+test mount wrapper to supply flags and credentials.

@@ -16,6 +16,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -99,6 +100,12 @@ func (wfs *WFS) Create(cancel <-chan struct{}, in *fuse.CreateIn, name string, o
 		inode = wfs.inodeToPath.Lookup(entryFullPath, newEntry.Attributes.Crtime, false, false, inode, true)
 	}
 
+	var placeholder *filer_pb.Entry
+	if wfs.option.SSES3CSIWrite {
+		placeholder = proto.Clone(newEntry).(*filer_pb.Entry)
+		wfs.mapPbIdFromLocalToFiler(placeholder)
+	}
+
 	wfs.outputPbEntry(&out.EntryOut, inode, newEntry)
 
 	// For deferred creates, bypass AcquireHandle (which calls maybeReadEntry
@@ -150,7 +157,7 @@ func (wfs *WFS) Create(cancel <-chan struct{}, in *fuse.CreateIn, name string, o
 
 	if wfs.option.SSES3CSIWrite {
 		if code := wfs.resizeCSIEncryptedFile(ctx, fileHandle, 0); code != fuse.OK {
-			wfs.rollbackFailedSSECreate(dirFullPath, entryFullPath, name, inode, openFh)
+			wfs.rollbackFailedSSECreate(dirFullPath, entryFullPath, name, inode, openFh, placeholder)
 			return code
 		}
 		wfs.outputHandleEntry(&out.EntryOut, inode, fileHandle)
@@ -164,41 +171,44 @@ func (wfs *WFS) Create(cancel <-chan struct{}, in *fuse.CreateIn, name string, o
 	return fuse.OK
 }
 
-// rollbackFailedSSECreate cleans up an eagerly created 0-byte unencrypted
-// placeholder on the filer when the follow-up SSE-S3 gateway write fails.
-// It deletes the filer entry only when it still carries the placeholder's
-// inode and remains unencrypted and empty, so a concurrent replacement or an
-// ambiguously committed SSE-S3 write is never removed.
-func (wfs *WFS) rollbackFailedSSECreate(dirFullPath, entryFullPath util.FullPath, name string, inode uint64, openFh FileHandleId) {
-	if current, _, err := wfs.lookupFilerEntry(context.Background(), entryFullPath); err == nil &&
-		current.GetAttributes().GetInode() == inode &&
-		current.SSEType() == filer_pb.SSEType_NONE &&
-		filer.FileSize(current) == 0 {
-		deleteReq := &filer_pb.DeleteEntryRequest{
-			Directory:    dirFullPath.Sanitized(),
-			Name:         name,
-			IsDeleteData: true,
-			Signatures:   []int32{wfs.signature},
-		}
-		resp, delErr := wfs.streamDeleteEntry(context.Background(), deleteReq)
-		if delErr != nil {
-			glog.Warningf("create %s: rollback unencrypted entry after SSE-S3 failure: %v", entryFullPath, delErr)
-		} else {
-			if wfs.metaCache != nil {
-				event := resp.GetMetadataEvent()
-				if event == nil {
-					event = metadataDeleteEvent(string(dirFullPath), name, false)
-				}
-				if applyErr := wfs.applyLocalMetadataEvent(context.Background(), event); applyErr != nil {
-					glog.Warningf("create %s: rollback local metadata apply failed: %v", entryFullPath, applyErr)
-					wfs.inodeToPath.InvalidateChildrenCache(dirFullPath)
-				}
-			}
-			wfs.inodeToPath.RemovePathOf(inode, entryFullPath)
-		}
+// Delete only the acknowledged placeholder. The filer compares and deletes it
+// under the same object lock as the gateway's conditional publication.
+func (wfs *WFS) rollbackFailedSSECreate(dirFullPath, entryFullPath util.FullPath, name string, inode uint64, openFh FileHandleId, placeholder *filer_pb.Entry) {
+	defer wfs.inodeToPath.Forget(inode, 1, nil, nil)
+	defer wfs.ReleaseHandle(openFh)
+	if placeholder.GetCommitTsNs() == 0 {
+		// A filer without a revision cannot distinguish an identical re-create.
+		wfs.inodeToPath.InvalidateChildrenCache(dirFullPath)
+		return
 	}
-	wfs.ReleaseHandle(openFh)
-	wfs.inodeToPath.Forget(inode, 1, nil, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	req := &filer_pb.ObjectTransactionRequest{
+		LockKey: string(entryFullPath), RouteKey: s3_constants.ObjectWriteRouteKeyPrefix + string(entryFullPath),
+		Condition: &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{
+			Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: placeholder,
+		}}},
+		Mutations:  []*filer_pb.ObjectMutation{{Type: filer_pb.ObjectMutation_DELETE, Directory: dirFullPath.Sanitized(), Name: name}},
+		Signatures: []int32{wfs.signature},
+	}
+	var resp *filer_pb.ObjectTransactionResponse
+	err := wfs.withFilerClient(ctx, false, wfs.filerRPCWait(), func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
+		var err error
+		resp, err = client.ObjectTransaction(ctx, req)
+		return err
+	})
+	if err != nil || resp == nil || resp.GetErrorCode() != filer_pb.FilerError_OK || resp.GetError() != "" {
+		wfs.inodeToPath.InvalidateChildrenCache(dirFullPath)
+	} else {
+		if wfs.metaCache != nil {
+			event := metadataDeleteEvent(string(dirFullPath), name, false)
+			event.TsNs = resp.GetLogTsNs()
+			if err := wfs.applyLocalMetadataEvent(ctx, event); err != nil {
+				wfs.inodeToPath.InvalidateChildrenCache(dirFullPath)
+			}
+		}
+		wfs.inodeToPath.RemovePathOf(inode, entryFullPath)
+	}
 }
 
 // createHandleVisible runs as soon as Create's handle can be found by other

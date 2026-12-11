@@ -39,10 +39,11 @@ func (fh *FileHandle) readFromChunksWithContext(ctx context.Context, buff []byte
 		if offset < 0 {
 			return 0, 0, errors.New("invalid read offset")
 		}
-		if offset >= int64(len(fh.sseStage.buf)) {
-			return 0, 0, io.EOF
+		n, err := fh.sseStage.data.ReadAt(buff, offset)
+		if n > 0 && err == io.EOF {
+			err = nil
 		}
-		return int64(copy(buff, fh.sseStage.buf[offset:])), 0, nil
+		return int64(n), 0, err
 	}
 
 	fileFullPath := fh.FullPath()

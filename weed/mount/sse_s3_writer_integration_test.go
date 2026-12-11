@@ -89,7 +89,7 @@ func TestMountedSSES3Write(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	for _, length := range []int{0, 65539, 5<<20 + 65553} {
+	for _, length := range []int{0, 65539, 5<<20 + 65553, 16 << 20, 16<<20 + 1, 32<<20 + 317} {
 		t.Run(strconv.Itoa(length), func(t *testing.T) {
 			payload := make([]byte, length)
 			rand.Read(payload)
@@ -155,7 +155,7 @@ func TestGatewayEncryptedWriteSizes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, length := range []int{0, 65539, 5<<20 + 65553} {
+	for _, length := range []int{0, 65539, 5<<20 + 65553, 16 << 20, 16<<20 + 1, 32<<20 + 317} {
 		t.Run(strconv.Itoa(length), func(t *testing.T) {
 			key := prefix + "/fuse-writer-size-" + strconv.Itoa(length) + "-" + strconv.FormatInt(time.Now().UnixNano(), 10)
 			object := &s3.HeadObjectInput{Bucket: aws.String(bucket), Key: &key}
