@@ -46,10 +46,9 @@ func (fh *FileHandle) hasDirtySSEStage() bool {
 }
 
 // dropCSIStageLocked clears fh.sseStage and closes its staging file.
-// When refundQuota is true (e.g. unlinked file, 4xx rejection, or abandoned
-// dirty data), any quota bytes charged for this stage are refunded as well.
+// Refund reservations for an unlinked, rejected or abandoned write.
 // Caller must hold wfs.fhLockTable[fh.fh] ExclusiveLock.
-func (wfs *WFS) dropCSIStageLocked(fh *FileHandle, refundQuota bool) {
+func (wfs *WFS) dropCSIStageLocked(fh *FileHandle) {
 	fh.entryLock.Lock()
 	stage := fh.sseStage
 	fh.sseStage = nil
@@ -57,7 +56,7 @@ func (wfs *WFS) dropCSIStageLocked(fh *FileHandle, refundQuota bool) {
 	if stage == nil {
 		return
 	}
-	wfs.finishCSIStage(stage, !refundQuota)
+	wfs.finishCSIStage(stage, false)
 }
 
 func (wfs *WFS) finishCSIStage(stage *sseCSIStage, published bool) {
@@ -264,27 +263,25 @@ func sseTransferContext(ctx context.Context, size uint64) (context.Context, cont
 	return context.WithTimeout(ctx, 2*time.Minute+time.Duration(size>>20)*time.Second)
 }
 
-// commitCSIStageLocked publishes fh.sseStage in one conditional S3 upload and
-// updates both the handle and metaCache with the Filer-acknowledged entry.
-// Caller must hold lockFlushTarget(fh) (publication lock + fhLockTable ExclusiveLock).
-func (wfs *WFS) commitCSIStageLocked(ctx context.Context, fh *FileHandle, path util.FullPath, dirPath string, stage *sseCSIStage) fuse.Status {
-	reader := wfs.option.SSES3Reader
-	if _, ok := reader.objectKey(string(path)); !ok {
-		return fuse.EACCES
-	}
+// publishCSIStage sends a read-only view. The caller holds lockFlushTarget
+// until the gateway result has been applied to the handle.
+func (wfs *WFS) publishCSIStage(ctx context.Context, path util.FullPath, stage *sseCSIStage) (string, error) {
 	size := stage.data.size
 	ctx, cancel := sseTransferContext(ctx, uint64(size))
 	defer cancel()
-	newETag, err := reader.putFileWithPlacement(ctx, wfs.option.FilerMountRootPath, string(path), stage.baseETag, wfs.option.Collection, stage.baseInode, io.NewSectionReader(&stage.data, 0, size), size)
-	if err != nil {
-		if isClientRejectedS3Error(err) {
-			wfs.dropCSIStageLocked(fh, true)
-		}
-		return csiEncryptedWriteError(err)
-	}
+	return wfs.option.SSES3Reader.putFileWithPlacement(ctx, wfs.option.FilerMountRootPath, string(path),
+		stage.baseETag, wfs.option.Collection, stage.baseInode, io.NewSectionReader(&stage.data, 0, size), size)
+}
+
+// Once publication succeeds, retire the previous stage even if refreshing
+// the entry fails. A later flush must not replay the previous version.
+func (wfs *WFS) acceptCSIStageLocked(ctx context.Context, fh *FileHandle, path util.FullPath, dirPath string, stage *sseCSIStage, newETag string) fuse.Status {
 	ack, version, err := wfs.lookupFilerEntry(ctx, path)
 	if err != nil || ack.GetAttributes().GetInode() != stage.baseInode || sseObjectETag(ack) != newETag {
-		wfs.dropCSIStageLocked(fh, false)
+		fh.entryLock.Lock()
+		fh.sseStage = nil
+		fh.entryLock.Unlock()
+		wfs.finishCSIStage(stage, true)
 		return fuse.EIO
 	}
 	fh.entryLock.Lock()
@@ -329,13 +326,20 @@ func (wfs *WFS) flushCSIEncryptedFile(ctx context.Context, fh *FileHandle) fuse.
 		return fuse.OK
 	}
 	if fh.isDeleted {
-		wfs.dropCSIStageLocked(fh, true)
+		wfs.dropCSIStageLocked(fh)
 		return fuse.OK
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	return wfs.commitCSIStageLocked(ctx, fh, path, dirPath, stage)
+	etag, err := wfs.publishCSIStage(ctx, path, stage)
+	if err != nil {
+		if isClientRejectedS3Error(err) {
+			wfs.dropCSIStageLocked(fh)
+		}
+		return csiEncryptedWriteError(err)
+	}
+	return wfs.acceptCSIStageLocked(ctx, fh, path, dirPath, stage, etag)
 }
 
 // flushOpenCSIHandle flushes any dirty staged SSE-S3 writes on inode before
@@ -382,37 +386,31 @@ func (wfs *WFS) resizeCSIEncryptedFile(ctx context.Context, fh *FileHandle, size
 		createdStage = true
 	}
 
-	var quotaDelta int64
-	peakCharged := stage.baseSize + uint64(stage.chargedQuota)
-	if size > peakCharged {
-		growth := size - peakCharged
-		if !wfs.reserveSSEQuota(int64(growth)) {
+	// The stage's pages are immutable while we hold the handle lock. Change
+	// only the length of a private view: reads past its last page yield zeros.
+	// Never truncate the backing file or attach a failed resize to the handle.
+	candidate := *stage
+	candidate.data.size = int64(size)
+	var extra int64
+	if reserved := stage.baseSize + uint64(stage.chargedQuota); size > reserved {
+		extra = int64(size - reserved)
+		if !wfs.reserveSSEQuota(extra) {
 			if createdStage {
 				stage.data.close()
 			}
 			return fuse.Status(syscall.ENOSPC)
 		}
-		stage.chargedQuota += int64(growth)
-		quotaDelta = int64(growth)
+		candidate.chargedQuota += extra
 	}
-
-	fh.entryLock.Lock()
-	if err := stage.data.truncate(int64(size)); err != nil {
-		fh.entryLock.Unlock()
-		wfs.settleSSEQuota(quotaDelta, 0)
-		stage.chargedQuota -= quotaDelta
+	etag, err := wfs.publishCSIStage(ctx, path, &candidate)
+	if err != nil {
+		wfs.settleSSEQuota(extra, 0)
 		if createdStage {
 			stage.data.close()
 		}
 		return csiEncryptedWriteError(err)
 	}
-	stage.dirty = true
-	if createdStage {
-		fh.sseStage = stage
-	}
-	fh.entryLock.Unlock()
-
-	return wfs.commitCSIStageLocked(ctx, fh, path, dirPath, stage)
+	return wfs.acceptCSIStageLocked(ctx, fh, path, dirPath, &candidate, etag)
 }
 
 func isClientRejectedS3Error(err error) bool {

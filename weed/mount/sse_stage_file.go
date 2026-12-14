@@ -25,8 +25,7 @@ type sseStageFile struct {
 }
 
 type sseStagePage struct {
-	slot  int64
-	valid int // bytes before a truncated tail or hole
+	slot int64
 }
 
 func (s *sseStageFile) open() error {
@@ -81,7 +80,6 @@ func (s *sseStageFile) readPage(index int64, buf []byte) error {
 	if _, err := s.aead.Open(buf[:0], nil, buf, aad); err != nil {
 		return err
 	}
-	clear(buf[page.valid:sseStagePageSize])
 	return nil
 }
 
@@ -141,7 +139,6 @@ func (s *sseStageFile) WriteAt(src []byte, off int64) (int, error) {
 		copy(buf[start:start+step], src[n:n+step])
 		page := s.pages[index]
 		page.slot ^= 1
-		page.valid = slices.Max([]int{page.valid, start + step})
 		aad := binary.LittleEndian.AppendUint64(nil, uint64(index))
 		sealed = s.aead.Seal(sealed[:0], nil, buf[:sseStagePageSize], aad)
 		if _, err := s.file.WriteAt(sealed, s.recordOffset(index, page.slot)); err != nil {
@@ -157,28 +154,4 @@ func (s *sseStageFile) WriteAt(src []byte, off int64) (int, error) {
 	}
 	s.size = max(s.size, off)
 	return len(src), nil
-}
-
-func (s *sseStageFile) truncate(size int64) error {
-	if size < 0 {
-		return syscall.EINVAL
-	}
-	if size < s.size && s.file != nil {
-		keep := (size + sseStagePageSize - 1) / sseStagePageSize
-		if err := s.file.Truncate(s.recordOffset(keep, 0)); err != nil {
-			return err
-		}
-		for index := range s.pages {
-			if index >= keep {
-				delete(s.pages, index)
-			}
-		}
-		index := size / sseStagePageSize
-		if page, ok := s.pages[index]; ok {
-			page.valid = slices.Min([]int{page.valid, int(size % sseStagePageSize)})
-			s.pages[index] = page
-		}
-	}
-	s.size = size
-	return nil
 }

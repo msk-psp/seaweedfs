@@ -8,7 +8,7 @@ import (
 	"testing"
 )
 
-func TestSSEStageFileSparseOverwriteAndTruncate(t *testing.T) {
+func TestSSEStageFileSparseOverwriteAndResizeView(t *testing.T) {
 	dir := t.TempDir()
 	s := &sseStageFile{dir: dir}
 	t.Cleanup(s.close)
@@ -29,17 +29,18 @@ func TestSSEStageFileSparseOverwriteAndTruncate(t *testing.T) {
 		}
 	}
 	check(append([]byte{0, 0}, data...))
-	if err := s.truncate(off + 1); err != nil {
-		t.Fatal(err)
+	view := *s
+	view.size = off + 1
+	buf := make([]byte, 4)
+	if n, err := view.ReadAt(buf, off); n != 1 || err != io.EOF || buf[0] != data[0] {
+		t.Fatal("resize view read past its end")
 	}
-	if err := s.truncate(off + 9); err != nil {
-		t.Fatal(err)
-	}
-	check(append([]byte{0, 0, 'c'}, make([]byte, 8)...))
+	check(append([]byte{0, 0}, data...))
 	if _, err := s.WriteAt([]byte("XYZ"), off+3); err != nil {
 		t.Fatal(err)
 	}
-	check([]byte{0, 0, 'c', 0, 0, 'X', 'Y', 'Z', 0, 0, 0})
+	copy(data[3:], "XYZ")
+	check(append([]byte{0, 0}, data...))
 	fd := s.file
 	s.close()
 	if _, err := fd.Stat(); !errors.Is(err, os.ErrClosed) {

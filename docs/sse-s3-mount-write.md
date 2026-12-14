@@ -1,8 +1,10 @@
 # Experimental SSE-S3 writes from Linux mounts
 
 `weed mount -sseS3Write` opts a writable mount into SSE-S3 writes and
-decrypts SSE-S3 objects on read through the registered S3 gateway. It is off
-by default and does not change the separate `-sseS3Read` option.
+decrypts SSE-S3 objects on read. Set `-sseS3Write.endpoint=https://s3.example.org:8443`
+to the gateway for both operations. The mount rejects missing or non-HTTPS
+endpoints and refuses redirects. This option is off by default. The separate
+`-sseS3Read` option uses `-sseS3Read.endpoint`.
 
 The Linux kernel enforces the existing owner, group, ACL and mode checks
 (`-defaultPermissions` is required); there is no per-UID setting.
@@ -20,7 +22,8 @@ uploading data (including for 0-byte creates/truncates) rather than honoring a
 client-supplied placement override, and rejects the bucket's default
 collection. If configured, the mount's existing `-collectionQuotaMB` is checked
 before file growth. Concurrent dirty handles share this mount-local reservation
-until publication. Direct S3 writes and other mounts have independent accounting.
+until publication. A delayed statistics reply retains the charge for writes
+published while the request was in flight. Direct S3 writes and other mounts have independent accounting.
 
 Security boundary: encrypted reads and regular-file content writes go through
 the S3 gateway under the mount's AWS credentials, whereas metadata-only
@@ -32,8 +35,9 @@ Dirty data is staged in an unlinked temporary file in the mount's write cache.
 The file contains authenticated encrypted pages with a per-handle key held in
 memory. Sparse holes require no pages. Each modified 64 KiB page may occupy two ciphertext slots during
 overwrite. Reserve cache space accordingly. A single conditional gateway upload publishes the whole
-file on flush, fsync or close. Truncation publishes synchronously. The single
-upload limit is 5 GiB. Partial edits to a published file can require reading and
+file on flush, fsync or close. Truncation publishes a resized view synchronously.
+If the gateway rejects it, a later flush preserves the original staged bytes
+and cannot replay the failed resize. The single upload limit is 5 GiB. Partial edits to a published file can require reading and
 uploading the entire object. A local staging disk or collection that runs out of
 space reports ENOSPC.
 

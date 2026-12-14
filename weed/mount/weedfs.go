@@ -211,7 +211,8 @@ type WFS struct {
 	dhMap                 *DirectoryHandleToInode
 	fuseServer            *fuse.Server
 	quotaMu               sync.Mutex
-	ssePendingQuota       int64 // unpublished growth survives periodic Filer quota refreshes
+	ssePendingQuota       int64 // growth reserved by dirty handles
+	ssePublishedQuota     int64 // growth published since the last statistics request
 	IsOverQuota           bool
 	accessReporter        *accessReporter // nil unless -accessReport
 	// Handle lock nesting order is defined at FileHandle.entryLock.

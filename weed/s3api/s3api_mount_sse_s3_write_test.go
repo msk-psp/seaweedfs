@@ -368,6 +368,8 @@ type sseS3RoundTripFiler struct {
 	mu                 sync.Mutex
 	entries            map[string]*filer_pb.Entry
 	nextKey            uint64
+	assignBarrier      chan struct{}
+	barrierRemaining   int
 }
 
 func newSSES3RoundTripFiler(vol *sseS3RoundTripVolume, collection string) *sseS3RoundTripFiler {
@@ -380,11 +382,26 @@ func newSSES3RoundTripFiler(vol *sseS3RoundTripVolume, collection string) *sseS3
 	}
 }
 
-func (f *sseS3RoundTripFiler) AssignVolume(_ context.Context, _ *filer_pb.AssignVolumeRequest) (*filer_pb.AssignVolumeResponse, error) {
+func (f *sseS3RoundTripFiler) AssignVolume(ctx context.Context, _ *filer_pb.AssignVolumeRequest) (*filer_pb.AssignVolumeResponse, error) {
 	f.mu.Lock()
 	f.nextKey++
 	fid := fmt.Sprintf("3,%08x01", f.nextKey)
+	barrier := f.assignBarrier
+	if barrier != nil {
+		f.barrierRemaining--
+	}
+	if barrier != nil && f.barrierRemaining == 0 {
+		close(barrier)
+		f.assignBarrier = nil
+	}
 	f.mu.Unlock()
+	if barrier != nil {
+		select {
+		case <-barrier:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 	return &filer_pb.AssignVolumeResponse{
 		FileId:     fid,
 		Count:      1,
@@ -527,7 +544,7 @@ func TestMountSSES3UploadDownloadRoundTrip(t *testing.T) {
 	}{
 		{"empty object", "alice/empty.bin", 0, 0, -1, -1},
 		{"single chunk encrypted", "alice/small.bin", 4096, 1, 17, 512},
-		{"multi chunk encrypted across 1MiB boundary", "alice/multi.bin", 1<<20 + 65537, 2, 1<<20 - 128, 1<<20 + 127},
+		{"multi chunk encrypted across 1MiB boundary", "alice/multi.bin", 17<<20 + 65537, 18, 1<<20 - 128, 1<<20 + 127},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			plaintext := make([]byte, tc.size)
@@ -537,6 +554,14 @@ func TestMountSSES3UploadDownloadRoundTrip(t *testing.T) {
 				}
 			}
 
+			if tc.wantChunks >= 4 {
+				// Release four concurrent assignments together to exercise the
+				// gateway callback under the race detector.
+				fakeFiler.mu.Lock()
+				fakeFiler.assignBarrier = make(chan struct{})
+				fakeFiler.barrierRemaining = 4
+				fakeFiler.mu.Unlock()
+			}
 			putRec := doMountUpload(tc.object, plaintext, "", 0)
 			if putRec.Code != http.StatusOK {
 				t.Fatalf("mount upload status = %d, want 200 (body=%s)", putRec.Code, putRec.Body.String())

@@ -622,6 +622,113 @@ func TestCSISSES3SingleUploadLimit(t *testing.T) {
 	}
 }
 
+func TestCSISSES3QuotaPublishedDuringRefresh(t *testing.T) {
+	f := &statsFiler{total: 1 << 30, release: make(chan struct{})}
+	wfs := newPagingWFS(t, util.FullPath("/"), nil, 0)
+	startFakeFiler(t, wfs, f)
+	wfs.option.Quota = 4 << 20
+	wfs.option.SSES3CSIWrite = true
+	wfs.ResetUncommittedBytes()
+	t.Cleanup(wfs.ResetUncommittedBytes)
+	if !wfs.reserveSSEQuota(3 << 20) {
+		t.Fatal("initial reservation failed")
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		wfs.checkQuotaOnce()
+	}()
+	waitUntil(t, "statistics snapshot", func() bool { return f.calls.Load() > 0 })
+	wfs.settleSSEQuota(3<<20, 3<<20)
+	close(f.release)
+	<-done
+	if wfs.reserveSSEQuota(2<<20) || !wfs.reserveSSEQuota(1<<20) {
+		t.Fatal("late statistics must leave exactly 1 MiB available")
+	}
+	wfs.settleSSEQuota(1<<20, 0)
+	// The next snapshot can retire the earlier charge (e.g. after deletion).
+	wfs.checkQuotaOnce()
+	if !wfs.reserveSSEQuota(4 << 20) {
+		t.Fatal("next refresh did not retire the previous charge")
+	}
+}
+
+// A statfs response may arrive after a newer quota snapshot has already
+// retired local charges. It must not restore the older usage.
+func TestCSISSES3QuotaIgnoresEarlierStatfs(t *testing.T) {
+	wfs := newPagingWFS(t, util.FullPath("/"), nil, 0)
+	startFakeFiler(t, wfs, &statsFiler{total: 1 << 30})
+	wfs.option.Quota = 4 << 20
+	wfs.option.SSES3CSIWrite = true
+	wfs.stats.quotaRefresh = 1
+	wfs.stats.UsedSize = 3 << 20
+	wfs.fetchStats(make(chan struct{}), 0)
+	if wfs.reserveSSEQuota(2 << 20) {
+		t.Fatal("statfs overwrote a more recent quota snapshot")
+	}
+}
+
+func TestCSISSES3RejectedResizePreservesWrites(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		persist    bool
+		size       uint64
+		httpStatus int
+		want       fuse.Status
+	}{
+		{"committed shrink", true, 0, http.StatusServiceUnavailable, fuse.EIO},
+		{"dirty shrink", false, 17, http.StatusServiceUnavailable, fuse.EIO},
+		{"dirty denied", false, 0, http.StatusForbidden, fuse.EACCES},
+		{"dirty extend", false, 4096, http.StatusForbidden, fuse.EACCES},
+		{"committed extend", true, 4096, http.StatusServiceUnavailable, fuse.EIO},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wfs, _, gw := newCSISSES3TestMount(t)
+			wfs.option.Quota = 4096
+			wfs.ResetUncommittedBytes()
+			t.Cleanup(wfs.ResetUncommittedBytes)
+			var out fuse.CreateOut
+			if status := wfs.Create(nil, createIn(syscall.O_CREAT|syscall.O_RDWR), "resize", &out); status != fuse.OK {
+				t.Fatal(status)
+			}
+			header := fuse.InHeader{NodeId: out.NodeId}
+			data := bytes.Repeat([]byte{0x5a}, 1024)
+			if _, status := wfs.Write(nil, &fuse.WriteIn{InHeader: header, Fh: out.Fh, Size: uint32(len(data))}, data); status != fuse.OK {
+				t.Fatal(status)
+			}
+			syncFile := func() {
+				t.Helper()
+				if status := wfs.Fsync(nil, &fuse.FsyncIn{InHeader: header, Fh: out.Fh}); status != fuse.OK {
+					t.Fatal(status)
+				}
+			}
+			if tc.persist {
+				syncFile()
+			}
+			gw.mu.Lock()
+			gw.failPUT = tc.httpStatus
+			gw.mu.Unlock()
+			var req fuse.SetAttrIn
+			req.NodeId, req.Valid, req.Size = out.NodeId, fuse.FATTR_SIZE, tc.size
+			status := wfs.SetAttr(nil, &req, &fuse.AttrOut{})
+			gw.mu.Lock()
+			gw.failPUT = 0
+			gw.mu.Unlock()
+			if status != tc.want {
+				t.Fatalf("resize = %v, want %v", status, tc.want)
+			}
+			if wfs.isOverQuotaAfter(3072) || !wfs.isOverQuotaAfter(3073) {
+				t.Error("rejected resize changed reserved quota")
+			}
+			syncFile()
+			wfs.Release(nil, &fuse.ReleaseIn{InHeader: header, Fh: out.Fh})
+			if got, ok := gw.decrypted("/b/pvc1/resize"); !ok || !bytes.Equal(got, data) {
+				t.Errorf("fsync after rejected resize stored %d bytes, want original %d", len(got), len(data))
+			}
+		})
+	}
+}
+
 func TestCSISSES3DirtyQuotaSurvivesRefresh(t *testing.T) {
 	wfs, _, _ := newCSISSES3TestMount(t)
 	wfs.option.Quota = 1024

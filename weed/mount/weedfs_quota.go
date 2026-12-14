@@ -76,7 +76,7 @@ func (wfs *WFS) isOverQuotaAfterLocked(growth uint64) bool {
 	}
 	uncommitted := atomic.LoadInt64(&uncommittedBytes)
 	_, usedSize := wfs.diskSizes()
-	headroom := wfs.option.Quota - int64(usedSize) - uncommitted - wfs.ssePendingQuota
+	headroom := wfs.option.Quota - int64(usedSize) - uncommitted - wfs.ssePendingQuota - wfs.ssePublishedQuota
 	return headroom < 0 || growth > uint64(headroom)
 }
 
@@ -102,7 +102,7 @@ func (wfs *WFS) settleSSEQuota(reserved, published int64) {
 	wfs.quotaMu.Lock()
 	defer wfs.quotaMu.Unlock()
 	wfs.ssePendingQuota -= reserved
-	wfs.AddUncommittedBytes(published)
+	wfs.ssePublishedQuota += published
 }
 
 func (wfs *WFS) loopCheckQuota() {
@@ -137,7 +137,9 @@ func (wfs *WFS) getQuotaCheckInterval() time.Duration {
 
 	_, usedSize := wfs.diskSizes()
 	uncommitted := atomic.LoadInt64(&uncommittedBytes)
-	totalUsed := int64(usedSize) + uncommitted
+	wfs.quotaMu.Lock()
+	totalUsed := int64(usedSize) + uncommitted + wfs.ssePublishedQuota
+	wfs.quotaMu.Unlock()
 
 	// If we're at 90% or more of quota, check more frequently
 	if float64(totalUsed) >= float64(wfs.option.Quota)*quotaWarningThreshold {
@@ -156,6 +158,11 @@ func (wfs *WFS) checkQuotaOnce() {
 			DiskType:    string(wfs.option.DiskType),
 		}
 
+		// Only charges present before the RPC can be retired by this snapshot.
+		// This loop issues one request at a time. Never hold quotaMu over I/O.
+		wfs.quotaMu.Lock()
+		published := wfs.ssePublishedQuota
+		wfs.quotaMu.Unlock()
 		resp, err := client.Statistics(ctx, request)
 		if err != nil {
 			glog.V(0).Infof("reading quota usage %v: %v", request, err)
@@ -163,8 +170,12 @@ func (wfs *WFS) checkQuotaOnce() {
 		}
 		glog.V(4).Infof("read quota usage: %+v", resp)
 
-		// Update the stats cache with latest filer data
+		// Install the snapshot and retire its charges atomically for reservations.
+		wfs.quotaMu.Lock()
+		defer wfs.quotaMu.Unlock()
+		wfs.ssePublishedQuota -= published
 		wfs.stats.Lock()
+		wfs.stats.quotaRefresh++
 		wfs.stats.UsedSize = resp.UsedSize
 		wfs.stats.TotalSize = resp.TotalSize
 		wfs.stats.LogicalUsedSize = resp.LogicalUsedSize
@@ -176,14 +187,12 @@ func (wfs *WFS) checkQuotaOnce() {
 
 		_, usedSize := wfs.diskSizes()
 		isOverQuota := int64(usedSize) > wfs.option.Quota
-		wfs.quotaMu.Lock()
 		if isOverQuota && !wfs.IsOverQuota {
 			glog.Warningf("Quota Exceeded! quota:%d used:%d", wfs.option.Quota, usedSize)
 		} else if !isOverQuota && wfs.IsOverQuota {
 			glog.Warningf("Within quota limit! quota:%d used:%d", wfs.option.Quota, usedSize)
 		}
 		wfs.IsOverQuota = isOverQuota
-		wfs.quotaMu.Unlock()
 
 		return nil
 	})

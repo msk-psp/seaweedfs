@@ -683,7 +683,7 @@ func (fh *FileHandle) ReleaseHandle() {
 	}
 
 	if fh.sseStage != nil {
-		fh.wfs.dropCSIStageLocked(fh, true)
+		fh.wfs.dropCSIStageLocked(fh)
 	}
 	if fh.entryChunkGroup != nil {
 		_ = fh.entryChunkGroup.Close()

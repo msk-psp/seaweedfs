@@ -849,7 +849,6 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 	}
 
 	// Create assign function for chunked upload
-	assignedCollectionVerified := false
 	assignFunc := func(ctx context.Context, count int, expectedDataSize uint64) (*operation.VolumeAssignRequest, *operation.AssignResult, error) {
 		assignResult, err := s3a.assignUploadVolume(ctx, &filer_pb.AssignVolumeRequest{
 			Count:            int32(count),
@@ -871,7 +870,6 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 		if err := verifyMountSSES3Collection(expectedCollection, assignResult.GetCollection()); err != nil {
 			return nil, nil, err
 		}
-		assignedCollectionVerified = true
 		// Convert filer_pb.AssignVolumeResponse to operation.AssignResult
 		result := &operation.AssignResult{
 			Fid:       assignResult.FileId,
@@ -919,7 +917,7 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 	// A 0-byte upload creates no chunks, so UploadReaderInChunks never invokes
 	// assignFunc. Still verify the Filer's path placement rule before creating
 	// or replacing the entry.
-	if expectedCollection != "" && !assignedCollectionVerified {
+	if expectedCollection != "" && len(chunkResult.FileChunks) == 0 {
 		if _, _, assignErr := assignFunc(r.Context(), 1, 0); assignErr != nil {
 			return "", mapChunkedUploadErrorToS3Error(r.Context(), assignErr), SSEResponseMetadata{}
 		}
