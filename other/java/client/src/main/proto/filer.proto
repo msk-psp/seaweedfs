@@ -563,8 +563,19 @@ message AppendToEntryRequest {
     string entry_name = 2;
     repeated FileChunk chunks = 3;
     map<string, string> chunk_auth = 4; // see CreateEntryRequest.chunk_auth
+    // Refuse the append, storing nothing, with NotFound when the entry does
+    // not exist (instead of creating it), or with FailedPrecondition when
+    // expected_inode is non-zero and the stored entry's inode differs (a
+    // delete and recreate at the name). With either field set, the handler
+    // returns these two codes for a refused condition only.
+    // A filer that checks them reports "append-conditions" in
+    // GetFilerConfigurationResponse.capabilities.
+    bool must_exist = 5;
+    uint64 expected_inode = 6;
 }
 message AppendToEntryResponse {
+    // Set when the filer checked must_exist and expected_inode.
+    bool conditions_checked = 1;
 }
 
 message DeleteEntryRequest {
@@ -627,11 +638,18 @@ message StreamRenameEntryRequest {
     bool is_moved = 6;
     string lock_name = 7; // see UpdateEntryRequest.lock_name
     string lock_token = 8;
+    // Fail with ErrEntryAlreadyExists, before anything moves, if the target
+    // exists (RENAME_NOREPLACE). A filer that checks it reports
+    // "rename-noreplace" in GetFilerConfigurationResponse.capabilities.
+    bool fail_if_target_exists = 9;
 }
 message StreamRenameEntryResponse {
     string directory = 1;
     EventNotification event_notification = 2;
     int64 ts_ns = 3;
+    // Set on every response of a rename whose fail_if_target_exists the
+    // filer checked.
+    bool fail_if_target_exists_checked = 4;
 }
 message AssignVolumeRequest {
     int32 count = 1;

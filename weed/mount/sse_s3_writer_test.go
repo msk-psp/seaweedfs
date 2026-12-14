@@ -59,12 +59,17 @@ func TestSSES3PutFile(t *testing.T) {
 
 func TestSSES3MountPrefix(t *testing.T) {
 	ctx := context.Background()
-	for _, invalid := range []string{"/buckets", "/outside/items", "buckets/a", "/buckets/a/../b", "/buckets/a//user"} {
-		if _, err := NewSSES3ReaderForMount(ctx, "/buckets", invalid, nil, nil, nil); err == nil {
+	for _, invalid := range []string{"/buckets", "/buckets/b", "/outside/items", "buckets/a", "/buckets/a/../b", "/buckets/a//user"} {
+		if _, err := NewSSES3ReaderForMount(ctx, "/buckets", invalid, "https://gateway.test"); err == nil {
 			t.Errorf("accepted mount path %q", invalid)
 		}
 	}
-	r, err := NewSSES3ReaderForMount(ctx, "/buckets", "/buckets/b/user", nil, nil, nil)
+	for _, endpoint := range []string{"", "http://gateway.test", "https://", "https://user@gateway.test", "https://gateway.test?redirect"} {
+		if _, err := NewSSES3ReaderForMount(ctx, "/buckets", "/buckets/b/user", endpoint); err == nil {
+			t.Errorf("accepted invalid write gateway %q", endpoint)
+		}
+	}
+	r, err := NewSSES3ReaderForMount(ctx, "/buckets", "/buckets/b/user", "https://gateway.test")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -78,7 +83,7 @@ func TestSSES3MountPrefix(t *testing.T) {
 	}
 }
 
-// The registered gateway remains the only destination for a write body,
+// The configured gateway remains the only destination for a write body,
 // including same-host redirects.
 func TestSSES3PutFileRejectsRedirect(t *testing.T) {
 	t.Setenv("AWS_ACCESS_KEY_ID", "writer")

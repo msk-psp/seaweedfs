@@ -482,6 +482,41 @@ func isNullVersionObject(entry *filer_pb.Entry, object string) bool {
 	return !isBareDirectory(entry)
 }
 
+// errDirectoryKeyHoldsObject answers a request on a "dir/" key whose directory
+// entry holds the object "dir" (see isDirectoryMarkerEntry) rather than a marker:
+// the entry's metadata is that object's, and "dir/" keeps none there.
+var errDirectoryKeyHoldsObject = errors.New("the directory entry holds the object named without the trailing slash")
+
+// checkKeyEntry reports whether entry, which the key object resolved to by its
+// filer path in an unversioned bucket, is that key's, as GET and HEAD of the key
+// tell. Both "dir" and "dir/" resolve to the filer path dir. A "dir/" key is the
+// directory: a file "dir" means the key does not exist, and a directory holding
+// the object "dir" is no marker, so "dir/" keeps no metadata there. A key without
+// the slash names no object on a bare directory, whose metadata is the marker's.
+func checkKeyEntry(entry *filer_pb.Entry, object string) error {
+	if !strings.HasSuffix(object, "/") {
+		if isBareDirectory(entry) {
+			return filer_pb.ErrNotFound
+		}
+		return nil
+	}
+	switch {
+	case !entry.IsDirectory:
+		return filer_pb.ErrNotFound
+	case !isDirectoryMarkerEntry(entry):
+		return errDirectoryKeyHoldsObject
+	}
+	return nil
+}
+
+// bareDirectoryView is how a "dir/" key over a directory holding the object "dir"
+// answers: the directory its other keys live in, as HEAD serves it, without the
+// object's data or metadata.
+func bareDirectoryView(entry *filer_pb.Entry) *filer_pb.Entry {
+	return &filer_pb.Entry{Name: entry.Name, IsDirectory: true, Attributes: &filer_pb.FuseAttributes{
+		Mtime: entry.GetAttributes().GetMtime(), FileMode: entry.GetAttributes().GetFileMode()}}
+}
+
 // checkDirectoryObject checks if the object is a directory object (ends with "/") and if it exists
 // Returns: (entry, isDirectoryObject, error)
 // - entry: the directory entry if found and is a directory
@@ -554,22 +589,6 @@ func (s3a *S3ApiServer) serveDirectoryContent(w http.ResponseWriter, r *http.Req
 		return
 	}
 
-	// A directory promoted over an uploaded object still holds that object's
-	// chunks while entry.Content stays empty; GET streams them like a regular
-	// object so it delivers the bytes HEAD reports for this entry.
-	if r.Method != http.MethodHead && len(entry.Content) == 0 && len(entry.Chunks) > 0 {
-		sseType := s3a.detectPrimarySSEType(entry)
-		if err := s3a.streamFromVolumeServersWithSSE(w, r, entry, sseType, bucket, object, ""); err != nil {
-			if streamCanceled(r.Context(), err) {
-				logCanceledStream(r, "serveDirectoryContent", bucket, object, err)
-			} else {
-				glog.Errorf("serveDirectoryContent: failed to stream %s/%s: %v", bucket, object, err)
-			}
-			writeStreamErrorResponse(w, r, err)
-		}
-		return
-	}
-
 	// Set content type - use stored MIME type or default. A directory without a stored
 	// mime and without data of its own answers application/x-directory, the marker type
 	// Hadoop-style clients (e.g. flink-s3-fs-presto) require to classify the path as a
@@ -603,9 +622,6 @@ func (s3a *S3ApiServer) serveDirectoryContent(w http.ResponseWriter, r *http.Req
 	w.Header().Set("Content-Type", contentType)
 
 	contentLength := int64(len(content))
-	if r.Method == http.MethodHead && len(entry.Chunks) > 0 {
-		contentLength = int64(entry.Attributes.FileSize)
-	}
 	statusCode := http.StatusOK
 	if r.Header.Get("Range") != "" && requestedPartNumber(r) == 0 {
 		// A ranged request answers like the object path does: 206 with its
@@ -745,6 +761,12 @@ func (s3a *S3ApiServer) handleDirectoryObjectRequest(w http.ResponseWriter, r *h
 		s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
 		return true // Request was handled (with error)
 	} else if dirEntry != nil {
+		if !isDirectoryMarkerEntry(dirEntry) {
+			// The entry holds the object "dir" (a prefix object, a promoted file
+			// or data kept remotely); "dir/" is the directory its other keys
+			// live in and answers as one, not with that object's data.
+			dirEntry = bareDirectoryView(dirEntry)
+		}
 		if errCode := s3a.recheckPolicyWithObjectEntry(r, bucket, object, string(s3_constants.ACTION_READ), dirEntry.Extended, handlerName); errCode != s3err.ErrNone {
 			s3err.WriteErrorResponse(w, r, errCode)
 			return true // Request was handled (denied)

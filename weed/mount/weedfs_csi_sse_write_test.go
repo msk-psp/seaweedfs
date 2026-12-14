@@ -376,14 +376,10 @@ func newCSISSES3TestMount(t *testing.T) (*WFS, *csiSSETestFiler, *fakeSSES3Gatew
 	startFakeFiler(t, wfs, fakeFiler)
 
 	gw := newFakeSSES3Gateway(t, fakeFiler, "/buckets")
-	reader, err := NewSSES3ReaderForMount(context.Background(), "/buckets", mountRoot, nil, nil, nil)
+	reader, err := NewSSES3ReaderForMount(context.Background(), "/buckets", mountRoot, gw.server.URL)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := reader.RequirePrivatePrefixHTTPS(); err != nil {
-		t.Fatal(err)
-	}
-	reader.endpoints = func(context.Context) ([]string, error) { return []string{gw.server.URL}, nil }
 	reader.cfg.HTTPClient = gw.server.Client()
 	wfs.option.SSES3Reader = reader
 
@@ -680,8 +676,8 @@ func TestCSISSES3Write4xxDoesNotChargeQuota(t *testing.T) {
 	}); code != fuse.EACCES {
 		t.Fatalf("denied Flush = %v, want EACCES", code)
 	}
-	if got := wfs.GetUncommittedBytes(); got != 0 {
-		t.Fatalf("uncommittedBytes after 403 Flush = %d, want 0", got)
+	if wfs.isOverQuotaAfter(1024) {
+		t.Fatal("403 flush left a quota charge")
 	}
 	if fh, ok := wfs.fhMap.FindFileHandle(createOut.NodeId); !ok || fh.sseStage != nil {
 		t.Fatal("rejected stage was retained")

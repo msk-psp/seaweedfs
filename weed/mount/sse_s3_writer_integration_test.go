@@ -275,14 +275,10 @@ func TestMountedSSES3FailedCreatePreservesPeer(t *testing.T) {
 	}))
 	t.Cleanup(gate.Close)
 	t.Cleanup(unblock)
-	reader, err := NewSSES3ReaderForMount(t.Context(), "/buckets", root, nil, nil, nil)
+	reader, err := NewSSES3ReaderForMount(t.Context(), "/buckets", root, gate.URL)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := reader.RequirePrivatePrefixHTTPS(); err != nil {
-		t.Fatal(err)
-	}
-	reader.endpoints = func(context.Context) ([]string, error) { return []string{gate.URL}, nil }
 	reader.cfg.HTTPClient = gate.Client()
 	wfs, _ := newCreateTestWFS(t)
 	wfs.option.FilerAddresses = []pb.ServerAddress{pb.ServerAddress(filerAddr)}
